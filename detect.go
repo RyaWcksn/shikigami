@@ -1,0 +1,188 @@
+package main
+
+import (
+	_ "embed"
+	"image"
+	"slices"
+
+	ort "github.com/yalue/onnxruntime_go"
+)
+
+// GantMan/nsfw_model MobileNetV2 (MIT, see third_party/), converted from its TFLite release with tf2onnx.
+// Input [1,224,224,3] NHWC RGB 0..1, output [1,5] softmax probabilities in this order:
+const size = 224
+
+var labels = []string{"drawings", "hentai", "neutral", "porn", "sexy"}
+
+//go:embed nsfw_mobilenet_v2.onnx
+var model []byte
+
+type Detector struct {
+	sess *ort.AdvancedSession
+	in   *ort.Tensor[float32]
+	out  *ort.Tensor[float32]
+}
+
+func NewDetector(libPath string) (*Detector, error) {
+	ort.SetSharedLibraryPath(libPath)
+	if err := ort.InitializeEnvironment(); err != nil {
+		return nil, err
+	}
+	in, err := ort.NewEmptyTensor[float32](ort.NewShape(1, size, size, 3))
+	if err != nil {
+		return nil, err
+	}
+	out, err := ort.NewEmptyTensor[float32](ort.NewShape(1, int64(len(labels))))
+	if err != nil {
+		return nil, err
+	}
+	// One thread, no spin-waiting: default ORT spins all cores between runs and
+	// steals CPU from OBS/the game for no speed gain at our ~4 frames/s.
+	opts, err := ort.NewSessionOptions()
+	if err != nil {
+		return nil, err
+	}
+	defer opts.Destroy()
+	for _, e := range []error{opts.SetIntraOpNumThreads(1), opts.SetInterOpNumThreads(1),
+		opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0")} {
+		if e != nil {
+			return nil, e
+		}
+	}
+	sess, err := ort.NewAdvancedSessionWithONNXData(model, []string{"input"}, []string{"Identity"},
+		[]ort.Value{in}, []ort.Value{out}, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &Detector{sess, in, out}, nil
+}
+
+// Detect returns the probability of each class; they sum to 1.
+func (d *Detector) Detect(img *image.NRGBA) (map[string]float32, error) {
+	preprocess(img, d.in.GetData())
+	if err := d.sess.Run(); err != nil {
+		return nil, err
+	}
+	scores := map[string]float32{}
+	for i, l := range labels {
+		scores[l] = d.out.GetData()[i]
+	}
+	return scores, nil
+}
+
+// preprocess mirrors the model's Keras loader: stretch to 224x224 with PIL NEAREST,
+// drop alpha, scale to 0..1, NHWC RGB.
+func preprocess(img *image.NRGBA, dst []float32) {
+	b := img.Bounds()
+	xs, ys := nearest(b.Dx()), nearest(b.Dy())
+	for oy, y := range ys {
+		for ox, x := range xs {
+			p := img.NRGBAAt(b.Min.X+x, b.Min.Y+y)
+			i := (oy*size + ox) * 3
+			dst[i], dst[i+1], dst[i+2] = float32(p.R)/255, float32(p.G)/255, float32(p.B)/255
+		}
+	}
+}
+
+// nearest maps output to input pixels like PIL's ImagingScaleAffine: it adds the scale step
+// by step, which rounds differently from (o+0.5)*scale when that lands on a whole number.
+func nearest(n int) (idx [size]int) {
+	s := float64(n) / size
+	for o, v := 0, s*0.5; o < size; o, v = o+1, v+s {
+		idx[o] = min(int(v), n-1)
+	}
+	return idx
+}
+
+const (
+	maxRegions = 6  // model runs per frame, at most
+	minRegion  = 40 // px; smaller blocks are text and icons
+)
+
+// regions returns the frame followed by the blocks inside it. A photo on a donation card is a small
+// part of the overlay, and the model misses it unless it sees the photo on its own.
+// shortcut: only splits on flat backgrounds, use an object detector if patterned card themes hide photos.
+func regions(img *image.NRGBA) []*image.NRGBA {
+	queue := []image.Rectangle{img.Bounds()}
+	for i := 0; i < len(queue) && len(queue) < maxRegions; i++ {
+		blocks := split(img, queue[i])
+		slices.SortFunc(blocks, func(a, b image.Rectangle) int { return b.Dx()*b.Dy() - a.Dx()*a.Dy() })
+		for _, b := range blocks {
+			if b != queue[i] && b.Dx() >= minRegion && b.Dy() >= minRegion && len(queue) < maxRegions {
+				queue = append(queue, b)
+			}
+		}
+	}
+	out := make([]*image.NRGBA, len(queue))
+	for i, r := range queue {
+		out[i] = img.SubImage(r).(*image.NRGBA)
+	}
+	return out
+}
+
+// split cuts r along the rows, then the columns, that hold only its most common colour.
+func split(img *image.NRGBA, r image.Rectangle) (blocks []image.Rectangle) {
+	bg := background(img, r)
+	for _, y := range runs(r.Min.Y, r.Max.Y, func(y int) bool { return flat(img, image.Rect(r.Min.X, y, r.Max.X, y+1), bg) }) {
+		for _, x := range runs(r.Min.X, r.Max.X, func(x int) bool { return flat(img, image.Rect(x, y[0], x+1, y[1]), bg) }) {
+			blocks = append(blocks, image.Rect(x[0], y[0], x[1], y[1]))
+		}
+	}
+	return blocks
+}
+
+// runs returns the [start, end) stretches between empty lines.
+func runs(from, to int, empty func(int) bool) (out [][2]int) {
+	start := -1
+	for i := from; i <= to; i++ {
+		if i < to && !empty(i) {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			out, start = append(out, [2]int{start, i}), -1
+		}
+	}
+	return out
+}
+
+// flat allows 3% other pixels, so a card's thin border or shadow doesn't join everything together.
+func flat(img *image.NRGBA, r image.Rectangle, bg [4]uint8) bool {
+	other := 0
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			p := pixel(img, x, y)
+			for c := range p {
+				if max(p[c], bg[c])-min(p[c], bg[c]) > 16 {
+					other++
+					break
+				}
+			}
+		}
+	}
+	return other*100 <= 3*r.Dx()*r.Dy()
+}
+
+func background(img *image.NRGBA, r image.Rectangle) (bg [4]uint8) {
+	count, best := map[[4]uint8]int{}, 0
+	for y := r.Min.Y; y < r.Max.Y; y += 2 {
+		for x := r.Min.X; x < r.Max.X; x += 2 {
+			p := pixel(img, x, y)
+			k := [4]uint8{p[0] >> 4, p[1] >> 4, p[2] >> 4, p[3] >> 4}
+			count[k]++
+			if count[k] > best {
+				best, bg = count[k], p
+			}
+		}
+	}
+	return bg
+}
+
+// pixel treats nearly transparent pixels as all the same colour.
+func pixel(img *image.NRGBA, x, y int) [4]uint8 {
+	p := [4]uint8(img.Pix[img.PixOffset(x, y):])
+	if p[3] < 32 {
+		return [4]uint8{}
+	}
+	return p
+}

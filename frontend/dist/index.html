@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shikigami</title>
+<style>
+  :root { --bg:#14161a; --card:#1d2026; --line:#2c3038; --text:#e8e9ec; --dim:#9aa0aa; --accent:#6d8cff; --ok:#3ecf8e; --bad:#ff5d5d; --warn:#f5b84a; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-width:320px; font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:12px; padding:16px 24px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:18px; margin:0; flex:1; }
+  main { padding:20px 24px; display:grid; gap:16px; max-width:1100px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  h2 { font-size:14px; margin:0 0 4px; }
+  .hint { color:var(--dim); font-size:12.5px; margin:0 0 12px; }
+  label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--dim); }
+  input, select { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:7px 8px; font:inherit; min-width:0; }
+  input:focus, select:focus, button:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+  button { background:var(--line); color:var(--text); border:0; border-radius:6px; padding:8px 14px; font:inherit; cursor:pointer; }
+  button:hover { filter:brightness(1.15); }
+  button.primary { background:var(--accent); color:#fff; font-weight:600; }
+  button.danger { background:var(--bad); color:#fff; font-weight:600; }
+  button.ghost { background:none; color:var(--dim); padding:6px 8px; }
+  button:disabled { opacity:.5; cursor:default; }
+  .row { display:grid; gap:10px; align-items:end; }
+  .conn { grid-template-columns: 2fr 1fr 2fr auto; }
+  .feed { grid-template-columns: 1.1fr 1.3fr 1.5fr 1.5fr 1.3fr auto; margin-bottom:10px; }
+  .pill { padding:4px 10px; border-radius:99px; font-size:12px; font-weight:600; background:var(--line); color:var(--dim); }
+  .pill.running { background:rgba(62,207,142,.15); color:var(--ok); }
+  .pill.error { background:rgba(255,93,93,.15); color:var(--bad); }
+  #statusMsg { margin:0; padding:10px 24px; background:rgba(255,93,93,.15); color:var(--text); }
+  #statusMsg:empty { display:none; }
+  .sens { display:flex; gap:8px; }
+  .sens label { flex-direction:row; align-items:center; gap:6px; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:8px 12px; color:var(--text); font-size:13px; cursor:pointer; }
+  .sens input { accent-color:var(--accent); }
+  #log { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:10px; }
+  .entry { background:var(--bg); border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  .entry img { width:100%; aspect-ratio:16/9; object-fit:cover; display:block; filter:blur(14px); background:#000; }
+  .entry img:hover { filter:none; }
+  .entry div { padding:8px 10px; font-size:12px; color:var(--dim); }
+  .entry b { color:var(--text); }
+  .entry button { margin:0 10px 10px; }
+  .empty { grid-column:1/-1; color:var(--dim); font-size:13px; }
+  #toast { position:fixed; bottom:16px; left:50%; transform:translateX(-50%); background:var(--bad); color:#fff; padding:10px 16px; border-radius:8px; display:none; max-width:80%; }
+  fieldset { border:0; padding:0; margin:0; display:grid; gap:16px; min-width:0; }
+  .setup { grid-template-columns: 1fr 2fr 1.3fr auto; }
+  .big { font-size:16px; padding:11px 20px; }
+  .state { margin:0 0 12px; font-weight:600; }
+  .state.ok { color:var(--ok); } .state.bad { color:var(--warn); }
+  .buttons { display:flex; gap:8px; margin-bottom:12px; }
+  ol { margin:0 0 12px; padding-left:20px; }
+  .overlay { display:flex; align-items:center; gap:10px; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin-bottom:10px; }
+  .overlay span { flex:1; }
+  .gone { color:var(--warn); font-size:13px; }
+  .sens span { display:flex; flex-direction:column; font-size:12px; color:var(--dim); }
+  .sens b { font-size:13.5px; color:var(--text); }
+  details { border:1px solid var(--line); border-radius:10px; padding:12px 16px; }
+  summary { cursor:pointer; color:var(--dim); }
+  details[open] summary { margin-bottom:12px; }
+  details .row { margin-bottom:12px; }
+  @media (max-width:760px) { .setup, .conn, .feed, .sens { display:grid; grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Shikigami</h1>
+  <span id="pill" class="pill">Protection is off</span>
+  <button id="toggle" class="primary big">Start protection</button>
+</header>
+<p id="statusMsg" role="status"></p>
+
+<main>
+  <fieldset id="settings">
+  <section>
+    <h2>1. Open OBS</h2>
+    <p id="obsState" class="state">Looking for OBS…</p>
+    <div id="obsHelp" hidden>
+      <ol>
+        <li>Open OBS on this computer.</li>
+        <li>In OBS, click <b>Tools</b>, then <b>WebSocket Server Settings</b>.</li>
+        <li>Tick <b>Enable WebSocket server</b> and click <b>OK</b>.</li>
+      </ol>
+    </div>
+    <div id="pluginHelp" hidden>
+      <p>OBS needs these free add-ons. Install each one, restart OBS, then click Check again.</p>
+      <div id="plugins" class="buttons"></div>
+    </div>
+    <button id="load">Check again</button>
+  </section>
+
+  <section>
+    <h2>2. Add your media share</h2>
+    <p class="hint">Shikigami sets up OBS for you. Copy the overlay link from your Trakteer, Saweria or Tako dashboard: the same link you would put in an OBS browser source. It is secret, so it shows as dots. Shikigami remembers the last link for each platform. More than one link? Add them one at a time.</p>
+    <div id="feeds"></div>
+    <form id="setup" class="row setup">
+      <label>Platform <select id="platform"></select></label>
+      <label>Overlay link <input id="url" type="password" placeholder="https://…" autocomplete="off" required></label>
+      <label>Scene your viewers see <select id="scene"></select></label>
+      <button class="primary" id="setupBtn">Set it up for me</button>
+    </form>
+  </section>
+
+  <section>
+    <h2>3. How strict should it be?</h2>
+    <div class="sens">
+      <label><input type="radio" name="sens" value="0.6"> <span><b>Relaxed</b>Fewest mistakes, may miss more</span></label>
+      <label><input type="radio" name="sens" value="0.45"> <span><b>Balanced</b>Best for most streamers</span></label>
+      <label><input type="radio" name="sens" value="0.3"> <span><b>Strict</b>Catches more, may blur safe clips</span></label>
+    </div>
+  </section>
+
+  <details>
+    <summary>Advanced settings</summary>
+    <p class="hint">You only need these if OBS runs on another computer or you made the OBS sources yourself.</p>
+    <div class="row conn">
+      <label>OBS computer <input id="host"></label>
+      <label>Port <input id="port" type="number"></label>
+      <label>Password <input id="password" type="password"></label>
+    </div>
+    <p class="hint">“Unchecked source” stays out of your live scene. “Viewer copy” is its Source Clone in your live scene, with a Dynamic Delay filter.</p>
+    <div id="manual"></div>
+    <button id="addFeed">+ Add by hand</button>
+  </details>
+  </fieldset>
+
+  <section>
+    <h2>Blurred clips</h2>
+    <p class="hint">Viewers see these clips heavily blurred and without sound. Blurred by mistake? Click “Show this clip”.</p>
+    <div id="log"><p class="empty">Nothing yet. Clips appear here when Shikigami blurs them.</p></div>
+  </section>
+</main>
+<div id="toast" role="alert"></div>
+
+<script>
+const App = () => window.go.main.App;
+const $ = (id) => document.getElementById(id);
+const PLATFORMS = ["Saweria", "Trakteer", "Tako"];
+const PLUGIN_LINKS = {
+  "Source Clone": "https://obsproject.com/forum/resources/source-clone.1632/",
+  "Dynamic Delay": "https://obsproject.com/forum/resources/dynamic-delay.1035/",
+};
+let settings, sources = { scenes: [], inputs: [], missing: [] }, running = false;
+
+function toast(msg, ok) {
+  const t = $("toast"); t.textContent = msg; t.style.display = "block"; t.style.background = ok ? "#1f7a53" : "";
+  clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", 10000);
+}
+
+function options(list, value, blank) {
+  const all = [...new Set([...(blank ? [""] : []), ...list, ...(value ? [value] : [])])];
+  return all.map(v => `<option value="${esc(v)}" ${v === value ? "selected" : ""}>${esc(v || blank || "")}</option>`).join("");
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c])); }
+
+// Only trust the list once OBS has answered.
+const gone = (f) => sources.current && !(sources.inputs.includes(f.rawSource) && sources.inputs.includes(f.delayedSource));
+
+function renderFeeds() {
+  $("feeds").innerHTML = settings.feeds.map((f, i) => `
+    <div class="overlay"><span><b>${esc(f.name)}</b> in scene “${esc(f.scene)}”${gone(f) ? '<br><b class="gone">Missing in OBS. Remove it here, then set it up again.</b>' : ""}</span>
+      <button class="ghost" data-remove="${i}">Remove</button></div>`).join("");
+  $("manual").innerHTML = settings.feeds.map((f, i) => `
+    <div class="row feed" data-i="${i}">
+      <label>Platform <select data-k="name">${options(PLATFORMS, f.name)}</select></label>
+      <label>Scene viewers see <select data-k="scene">${options(sources.scenes, f.scene, "— pick —")}</select></label>
+      <label>Unchecked source <select data-k="rawSource">${options(sources.inputs, f.rawSource, "— pick —")}</select></label>
+      <label>Viewer copy <select data-k="delayedSource">${options(sources.inputs, f.delayedSource, "— pick —")}</select></label>
+      <label>Extra “Blocked” card <select data-k="blockedCard">${options(sources.inputs, f.blockedCard, "None")}</select></label>
+    </div>`).join("");
+}
+
+function renderSources(err) {
+  const missing = sources.missing || [];
+  $("obsState").className = "state " + (err || missing.length ? "bad" : "ok");
+  $("obsState").textContent = err ? "Can't find OBS yet." : missing.length ? "OBS is open, but needs an add-on." : "✓ OBS is ready.";
+  $("obsHelp").hidden = !err;
+  $("pluginHelp").hidden = !!err || !missing.length;
+  $("plugins").innerHTML = missing.map(p => `<button type="button" data-plugin="${esc(p)}">Get ${esc(p)}</button>`).join("");
+  $("setupBtn").disabled = !!err || missing.length > 0;
+  $("scene").innerHTML = options(sources.scenes || [], $("scene").value || sources.current);
+  renderFeeds();
+}
+
+async function checkOBS() {
+  let err;
+  try { sources = await App().ListOBSSources(settings); } catch (e) { err = e; }
+  renderSources(err);
+}
+
+function readForm() {
+  settings.obsHost = $("host").value.trim();
+  settings.obsPort = +$("port").value;
+  settings.obsPassword = $("password").value;
+  settings.threshold = +document.querySelector("input[name=sens]:checked").value;
+}
+
+async function save() { readForm(); await App().SaveSettings(settings); }
+
+function setRunning(on, state, msg) {
+  running = on;
+  $("settings").disabled = on;
+  $("toggle").textContent = on ? "Stop protection" : "Start protection";
+  $("toggle").className = "big " + (on ? "danger" : "primary");
+  $("pill").className = "pill " + (state || (on ? "running" : ""));
+  $("pill").textContent = { running: "Protection is on", error: "Not protected", stopped: "Protection is off" }[state] || (on ? "Protection is on" : "Protection is off");
+  $("statusMsg").textContent = state === "error" ? `Clips are not being checked right now. ${msg}` : "";
+}
+
+$("manual").addEventListener("change", (e) => {
+  const row = e.target.closest("[data-i]"); if (!row) return;
+  settings.feeds[+row.dataset.i][e.target.dataset.k] = e.target.value;
+  save().catch(toast);
+});
+$("feeds").addEventListener("click", async (e) => {
+  if (e.target.dataset.remove === undefined) return;
+  const f = settings.feeds[+e.target.dataset.remove];
+  if (!confirm(`Remove ${f.name}? Its clips will stop showing on your stream. If you made its OBS sources yourself, delete them in OBS too.`)) return;
+  try { await App().RemoveOverlay(f.name); settings = await App().GetSettings(); fillLink(); } catch (err) { toast(err); }
+  await checkOBS();
+});
+$("addFeed").onclick = () => {
+  const used = settings.feeds.map(f => f.name);
+  settings.feeds.push({ name: PLATFORMS.find(p => !used.includes(p)) || PLATFORMS[0], scene: sources.scenes[0] || "", rawSource: "", delayedSource: "", blockedCard: "" });
+  renderFeeds(); save().catch(toast);
+};
+for (const id of ["host", "port", "password"]) $(id).addEventListener("change", () => save().catch(toast));
+document.querySelectorAll("input[name=sens]").forEach(r => r.addEventListener("change", () => save().catch(toast)));
+
+$("load").onclick = async () => {
+  readForm();
+  $("load").disabled = true;
+  await checkOBS();
+  $("load").disabled = false;
+};
+$("plugins").addEventListener("click", (e) => {
+  if (e.target.dataset.plugin) window.runtime.BrowserOpenURL(PLUGIN_LINKS[e.target.dataset.plugin]);
+});
+const fillLink = () => { $("url").value = settings.links?.[$("platform").value] || ""; };
+$("platform").onchange = fillLink;
+$("url").oninput = () => { // pick the platform the link belongs to
+  const p = PLATFORMS.find(p => $("url").value.toLowerCase().includes(p.toLowerCase() + "."));
+  if (p) $("platform").value = p;
+};
+$("setup").onsubmit = async (e) => {
+  e.preventDefault();
+  $("setupBtn").disabled = true;
+  try {
+    await save();
+    const name = await App().SetupOverlay($("platform").value, $("scene").value, $("url").value);
+    settings = await App().GetSettings();
+    fillLink();
+    toast(`${name} is ready. In OBS, drag “${name} Media DELAYED” to where you want it, then click Start protection.`, true);
+  } catch (err) { toast(err); }
+  await checkOBS();
+};
+
+$("toggle").onclick = async () => {
+  $("toggle").disabled = true;
+  try {
+    if (running) { await App().Stop(); setRunning(false, "stopped"); }
+    else {
+      await save();
+      if (!settings.feeds.length) throw "Add your media share in step 2 first.";
+      await checkOBS();
+      const lost = settings.feeds.find(gone);
+      if (lost) throw `${lost.name} is missing in OBS. Remove it in step 2, then set it up again.`;
+      const bad = settings.feeds.find(f => !f.scene || !f.rawSource || !f.delayedSource);
+      if (bad) throw `Open Advanced settings and fill in every box for ${bad.name}.`;
+      await App().Start(); setRunning(true, "running");
+    }
+  } catch (e) { toast(e); }
+  finally { $("toggle").disabled = false; }
+};
+
+window.runtime.EventsOn("status", (s) => setRunning(s.state !== "stopped", s.state, s.message));
+window.runtime.EventsOn("blocked", (b) => {
+  const log = $("log");
+  log.querySelector(".empty")?.remove();
+  const labels = Object.entries(b.labels || {}).map(([k, v]) => `${k.replace(/_/g, " ").toLowerCase()} ${Math.round(v * 100)}%`).join(", ");
+  const el = document.createElement("div");
+  el.className = "entry";
+  el.innerHTML = `<img alt="Blocked frame from ${esc(b.feed)}" src="${esc(b.image)}"><div><b>${esc(b.feed)}</b> · ${esc(b.time)}<br>${esc(labels)}</div><button>Show this clip</button>`;
+  el.querySelector("button").onclick = async (e) => {
+    try { await App().Restore(b.feed); e.target.textContent = "Shown"; e.target.disabled = true; } catch (err) { toast(err); }
+  };
+  log.prepend(el);
+});
+
+(async () => {
+  settings = await App().GetSettings();
+  settings.feeds = settings.feeds || [];
+  $("host").value = settings.obsHost; $("port").value = settings.obsPort; $("password").value = settings.obsPassword;
+  const sens = document.querySelector(`input[name=sens][value="${settings.threshold}"]`) || document.querySelector('input[name=sens][value="0.45"]');
+  sens.checked = true;
+  $("platform").innerHTML = options(PLATFORMS, PLATFORMS.find(p => settings.links?.[p]) || PLATFORMS[0]);
+  fillLink();
+  renderFeeds();
+  setRunning(await App().IsRunning());
+  checkOBS();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+# Build output
+/dist/
+/shikigami
+/shikigami-test
+*.exe
+# ONNX Runtime binaries: build.sh downloads them
+/lib/

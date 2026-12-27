@@ -1,0 +1,502 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/andreykaipov/goobs"
+	"github.com/andreykaipov/goobs/api/events/subscriptions"
+	"github.com/andreykaipov/goobs/api/requests/filters"
+	"github.com/andreykaipov/goobs/api/requests/general"
+	"github.com/andreykaipov/goobs/api/requests/inputs"
+	"github.com/andreykaipov/goobs/api/requests/sceneitems"
+	"github.com/andreykaipov/goobs/api/requests/sources"
+	wr "github.com/wailsapp/wails/v2/pkg/runtime"
+)
+
+const (
+	interval    = 250 * time.Millisecond // screenshot round
+	shotWidth   = 640.0
+	restartWait = 3 * time.Second
+)
+
+// "sexy" (swimwear, lingerie) is left out on purpose: it is usually allowed on stream.
+var nsfwLabels = map[string]bool{"porn": true, "hentai": true}
+
+type Settings struct {
+	OBSHost     string            `json:"obsHost"`
+	OBSPort     int               `json:"obsPort"`
+	OBSPassword string            `json:"obsPassword"`
+	Threshold   float32           `json:"threshold"` // lower = stricter
+	Delay       float64           `json:"delay"`     // seconds; must match the Dynamic Delay filter
+	Feeds       []FeedConfig      `json:"feeds"`
+	Links       map[string]string `json:"links"` // last overlay link per platform; secret, stays in settings.json
+}
+
+type OBSSources struct {
+	Scenes  []string `json:"scenes"`
+	Current string   `json:"current"` // the scene that is live now
+	Inputs  []string `json:"inputs"`
+	Missing []string `json:"missing"` // OBS plugins that still need installing
+}
+
+type App struct {
+	ctx      context.Context
+	mu       sync.Mutex // guards everything below
+	settings Settings
+	det      *Detector
+	obs      *goobs.Client
+	feeds    []*Feed
+	stop     context.CancelFunc
+	done     chan struct{}
+}
+
+func NewApp() *App { return &App{} }
+
+func (a *App) startup(ctx context.Context) {
+	a.ctx = ctx
+	a.settings = loadSettings()
+}
+
+func (a *App) shutdown(context.Context) { a.Stop() }
+
+func appDir() string {
+	d, _ := os.UserConfigDir()
+	return filepath.Join(d, "shikigami")
+}
+
+func loadSettings() Settings {
+	s := Settings{OBSHost: "localhost", OBSPort: 4455, Threshold: 0.45, Delay: 2.5}
+	if raw, err := os.ReadFile(filepath.Join(appDir(), "settings.json")); err == nil {
+		json.Unmarshal(raw, &s)
+	}
+	if s.OBSPassword == "" {
+		s.OBSPort, s.OBSPassword = obsWebsocketConfig(s.OBSPort)
+	}
+	return s
+}
+
+// obsWebsocketConfig reads the port and password OBS saved for its built-in
+// WebSocket server, so the streamer never has to copy them by hand.
+func obsWebsocketConfig(fallbackPort int) (int, string) {
+	d, _ := os.UserConfigDir() // %APPDATA% on Windows, ~/.config on Linux
+	raw, err := os.ReadFile(filepath.Join(d, "obs-studio", "plugin_config", "obs-websocket", "config.json"))
+	var c struct {
+		Port     int    `json:"server_port"`
+		Password string `json:"server_password"`
+	}
+	if err != nil || json.Unmarshal(raw, &c) != nil || c.Port == 0 {
+		return fallbackPort, ""
+	}
+	return c.Port, c.Password
+}
+
+func (a *App) GetSettings() Settings {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.settings
+}
+
+func (a *App) SaveSettings(s Settings) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stop != nil {
+		return errors.New("stop watching before changing settings")
+	}
+	a.settings = s
+	raw, _ := json.MarshalIndent(s, "", "  ")
+	if err := os.MkdirAll(appDir(), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(appDir(), "settings.json"), raw, 0o600)
+}
+
+// ListOBSSources fills the dropdowns in the UI.
+func (a *App) ListOBSSources(s Settings) (OBSSources, error) {
+	obs, err := connect(s)
+	if err != nil {
+		return OBSSources{}, err
+	}
+	defer obs.Disconnect()
+	var out OBSSources
+	scenes, err := obs.Scenes.GetSceneList()
+	if err != nil {
+		return out, err
+	}
+	out.Current = scenes.CurrentProgramSceneName
+	for _, sc := range scenes.Scenes {
+		if sc.SceneName != hiddenScene {
+			out.Scenes = append(out.Scenes, sc.SceneName)
+		}
+	}
+	ins, err := obs.Inputs.GetInputList(inputs.NewGetInputListParams())
+	if err != nil {
+		return out, err
+	}
+	for _, in := range ins.Inputs {
+		out.Inputs = append(out.Inputs, in.InputName)
+	}
+	out.Missing, err = missingPlugins(obs)
+	return out, err
+}
+
+func connect(s Settings) (*goobs.Client, error) {
+	// No events: we use none, and goobs panics when one arrives during Disconnect.
+	obs, err := goobs.New(fmt.Sprintf("%s:%d", s.OBSHost, s.OBSPort), goobs.WithPassword(s.OBSPassword),
+		goobs.WithEventSubscriptions(subscriptions.None))
+	if err != nil {
+		return nil, fmt.Errorf("can't reach OBS (is it open, with Tools > WebSocket Server Settings > Enable on?): %w", err)
+	}
+	return obs, nil
+}
+
+func (a *App) IsRunning() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.stop != nil
+}
+
+func (a *App) Start() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stop != nil {
+		return nil
+	}
+	if len(a.settings.Feeds) == 0 {
+		return errors.New("add at least one overlay first")
+	}
+	if a.det == nil {
+		lib, err := onnxruntimePath()
+		if err != nil {
+			return fmt.Errorf("couldn't unpack the detector library: %w", err)
+		}
+		det, err := NewDetector(lib)
+		if err != nil {
+			return fmt.Errorf("couldn't load the detector (%s): %w", lib, err)
+		}
+		a.det = det
+	}
+	a.feeds = nil
+	for _, fc := range a.settings.Feeds {
+		a.feeds = append(a.feeds, &Feed{Cfg: fc, detect: a.det.Detect, labels: nsfwLabels,
+			threshold: a.settings.Threshold, delay: time.Duration(a.settings.Delay * float64(time.Second))})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.stop, a.done = cancel, make(chan struct{})
+	go a.loop(ctx, a.settings, a.done)
+	return nil
+}
+
+func (a *App) Stop() {
+	a.mu.Lock()
+	stop, done := a.stop, a.done
+	a.mu.Unlock()
+	if stop == nil {
+		return
+	}
+	stop()
+	<-done
+	a.mu.Lock()
+	a.stop = nil
+	a.mu.Unlock()
+	a.status("stopped", "Stopped")
+}
+
+// Restore re-shows an overlay the streamer judged a false positive.
+func (a *App) Restore(name string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, f := range a.feeds {
+		if f.Cfg.Name == name {
+			f.Restore()
+			if a.obs == nil {
+				return errors.New("not connected to OBS")
+			}
+			return a.apply(f, Unblock, nil, "")
+		}
+	}
+	return fmt.Errorf("no overlay named %q", name)
+}
+
+// onnxruntimePath writes the embedded ONNX Runtime library to the config folder,
+// because the OS can only load a library from a file. The name carries a hash of its
+// contents, so an update never overwrites a copy another running instance has loaded.
+func onnxruntimePath() (string, error) {
+	if ortLib == nil {
+		exe, _ := os.Executable()
+		return filepath.Join(filepath.Dir(exe), ortName), nil
+	}
+	sum := sha256.Sum256(ortLib)
+	dir := filepath.Join(appDir(), "runtime")
+	path := filepath.Join(dir, fmt.Sprintf("%x-%s", sum[:6], ortName))
+	if fi, err := os.Stat(path); err == nil && fi.Size() == int64(len(ortLib)) {
+		return path, nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	// Write to a temp file and rename, so a crash never leaves a half-written library.
+	tmp, err := os.CreateTemp(dir, "ort-*")
+	if err != nil {
+		return "", err
+	}
+	_, err = tmp.Write(ortLib)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+		return "", err
+	}
+	return path, nil
+}
+
+func (a *App) status(state, msg string) {
+	if a.ctx != nil {
+		wr.EventsEmit(a.ctx, "status", map[string]string{"state": state, "message": msg})
+	}
+}
+
+func (a *App) loop(ctx context.Context, s Settings, done chan struct{}) {
+	defer close(done)
+	for ctx.Err() == nil {
+		err := a.watch(ctx, s)
+		if ctx.Err() != nil {
+			return
+		}
+		a.status("error", fmt.Sprintf("%v. Retrying in 3 s…", err))
+		select {
+		case <-ctx.Done():
+		case <-time.After(restartWait):
+		}
+	}
+}
+
+func (a *App) watch(ctx context.Context, s Settings) error {
+	obs, err := connect(s)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		a.mu.Lock()
+		// Leaving (Stop or error): put every overlay back so nothing stays hidden.
+		for _, f := range a.feeds {
+			if f.blocked {
+				f.blocked = false
+				a.apply(f, Unblock, nil, "")
+			}
+		}
+		a.obs = nil
+		a.mu.Unlock()
+		obs.Disconnect()
+	}()
+	a.mu.Lock()
+	a.obs = obs
+	// Start visible: never leave the stream stuck blocked after a restart.
+	for _, f := range a.feeds {
+		if err := armDelay(obs, f.Cfg.DelayedSource, s.Delay); err != nil {
+			a.mu.Unlock()
+			return err
+		}
+		f.blocked, f.allowed = false, false
+		if err := a.apply(f, Unblock, nil, ""); err != nil {
+			a.mu.Unlock()
+			return err
+		}
+	}
+	a.mu.Unlock()
+	a.status("running", "Watching")
+	for {
+		t0 := time.Now()
+		if err := a.round(); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(interval - time.Since(t0)):
+		}
+	}
+}
+
+func (a *App) round() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, f := range a.feeds {
+		shot, err := a.obs.Sources.GetSourceScreenshot(sources.NewGetSourceScreenshotParams().
+			WithSourceName(f.Cfg.RawSource).WithImageFormat("png").WithImageWidth(shotWidth))
+		var img *image.NRGBA
+		var raw []byte
+		switch {
+		case err != nil && strings.Contains(err.Error(), "Failed to render screenshot"):
+			// OBS can't screenshot a 0x0 source (e.g. an Image source with no file). Its clone
+			// shows nothing either, so count it as an empty overlay instead of an error.
+			img = image.NewNRGBA(image.Rect(0, 0, 1, 1))
+		case err != nil:
+			return fmt.Errorf("screenshot of %q failed: %w", f.Cfg.RawSource, err)
+		default:
+			if raw, err = base64.StdEncoding.DecodeString(shot.ImageData[strings.IndexByte(shot.ImageData, ',')+1:]); err != nil {
+				return err
+			}
+			decoded, err := png.Decode(bytes.NewReader(raw))
+			if err != nil {
+				return err
+			}
+			img = toNRGBA(decoded)
+		}
+		action, hits, err := f.Step(time.Now(), img)
+		if err != nil {
+			return err
+		}
+		if action != None {
+			dataURI := ""
+			if action == Block { // only reachable with a real screenshot: an empty image never blocks
+				saveShot(f.Cfg.Name, raw)
+				dataURI = shot.ImageData
+			}
+			if err := a.apply(f, action, hits, dataURI); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// apply blurs and mutes the delayed copy (or undoes that) and tells the UI. Caller holds a.mu.
+func (a *App) apply(f *Feed, action Action, hits map[string]float32, dataURI string) error {
+	block := action == Block
+	visible := true
+	if block {
+		visible = blur(a.obs, f) == nil // can't blur or mute: hide it instead
+	} else if err := unblur(a.obs, f); err != nil {
+		return err
+	}
+	if err := setVisible(a.obs, f.Cfg.Scene, f.Cfg.DelayedSource, visible); err != nil {
+		return err
+	}
+	if f.Cfg.BlockedCard != "" {
+		if err := setVisible(a.obs, f.Cfg.Scene, f.Cfg.BlockedCard, block); err != nil {
+			return err
+		}
+	}
+	if a.ctx != nil && block {
+		wr.EventsEmit(a.ctx, "blocked", map[string]any{
+			"feed": f.Cfg.Name, "time": time.Now().Format("15:04:05"), "labels": hits, "image": dataURI})
+	}
+	return nil
+}
+
+// The blur is two of OBS's built-in scaling filters: shrink to 6x4 pixels, then stretch back.
+// At 16x9 a person was still recognisable.
+const shrinkFilter, stretchFilter = "Shikigami shrink", "Shikigami stretch"
+
+func blur(obs *goobs.Client, f *Feed) error {
+	src := f.Cfg.DelayedSource
+	item, err := obs.SceneItems.GetSceneItemId(sceneitems.NewGetSceneItemIdParams().
+		WithSceneName(f.Cfg.Scene).WithSourceName(src))
+	if err != nil {
+		return err
+	}
+	t, err := obs.SceneItems.GetSceneItemTransform(sceneitems.NewGetSceneItemTransformParams().
+		WithSceneName(f.Cfg.Scene).WithSceneItemId(item.SceneItemId))
+	if err != nil {
+		return err
+	}
+	w, h := int(t.SceneItemTransform.SourceWidth), int(t.SceneItemTransform.SourceHeight)
+	if w == 0 || h == 0 {
+		return fmt.Errorf("%q has no size", src)
+	}
+	// Created per block, because OBS runs the newest filter last: a blur that ran before
+	// Dynamic Delay would reach viewers as late as the clip itself.
+	for _, x := range []struct{ name, res string }{{shrinkFilter, "6x4"}, {stretchFilter, fmt.Sprintf("%dx%d", w, h)}} {
+		if _, err := obs.Filters.CreateSourceFilter(filters.NewCreateSourceFilterParams().
+			WithSourceName(src).WithFilterName(x.name).WithFilterKind("scale_filter").
+			WithFilterSettings(map[string]any{"resolution": x.res, "sampling": "bicubic"})); err != nil {
+			return err
+		}
+	}
+	m, err := obs.Inputs.GetInputMute(inputs.NewGetInputMuteParams().WithInputName(src))
+	if err != nil || m.InputMuted {
+		return err
+	}
+	if _, err := obs.Inputs.SetInputMute(inputs.NewSetInputMuteParams().WithInputName(src).WithInputMuted(true)); err != nil {
+		return err
+	}
+	f.muted = true
+	return nil
+}
+
+func unblur(obs *goobs.Client, f *Feed) error {
+	for _, name := range []string{shrinkFilter, stretchFilter} {
+		// Fails when there is no blur to remove, which is the normal case at startup.
+		obs.Filters.RemoveSourceFilter(filters.NewRemoveSourceFilterParams().
+			WithSourceName(f.Cfg.DelayedSource).WithFilterName(name))
+	}
+	if !f.muted { // leave a mute the streamer set alone
+		return nil
+	}
+	if _, err := obs.Inputs.SetInputMute(inputs.NewSetInputMuteParams().
+		WithInputName(f.Cfg.DelayedSource).WithInputMuted(false)); err != nil {
+		return err
+	}
+	f.muted = false
+	return nil
+}
+
+const delayKind = "dynamic_delay_filter"
+
+// armDelay turns the Dynamic Delay filter on. It starts at zero delay every time OBS starts,
+// whatever its Duration says, until its "Skip Begin" hotkey is pressed.
+func armDelay(obs *goobs.Client, src string, seconds float64) error {
+	list, err := obs.Filters.GetSourceFilterList(filters.NewGetSourceFilterListParams().WithSourceName(src))
+	if err != nil {
+		return fmt.Errorf("can't read the filters of %q: %w", src, err)
+	}
+	for _, x := range list.Filters {
+		if x.FilterKind != delayKind || !x.FilterEnabled {
+			continue
+		}
+		// A longer Duration would still be playing flagged frames when the blur is removed.
+		if _, err := obs.Filters.SetSourceFilterSettings(filters.NewSetSourceFilterSettingsParams().
+			WithSourceName(src).WithFilterName(x.FilterName).
+			WithFilterSettings(map[string]any{"duration": seconds})); err != nil {
+			return err
+		}
+		_, err := obs.General.TriggerHotkeyByName(general.NewTriggerHotkeyByNameParams().
+			WithHotkeyName("skip_begin").WithContextName(src))
+		return err
+	}
+	return fmt.Errorf("add a Dynamic Delay filter to %q in OBS, or viewers see clips before they are checked", src)
+}
+
+func saveShot(feed string, png []byte) {
+	dir := filepath.Join(appDir(), "blocked")
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s-%s.png", feed, time.Now().Format("20060102-150405"))), png, 0o644)
+}
+
+func setVisible(obs *goobs.Client, scene, source string, on bool) error {
+	item, err := obs.SceneItems.GetSceneItemId(sceneitems.NewGetSceneItemIdParams().
+		WithSceneName(scene).WithSourceName(source))
+	if err != nil {
+		return fmt.Errorf("%q is not in scene %q: %w", source, scene, err)
+	}
+	_, err = obs.SceneItems.SetSceneItemEnabled(sceneitems.NewSetSceneItemEnabledParams().
+		WithSceneName(scene).WithSceneItemId(item.SceneItemId).WithSceneItemEnabled(on))
+	return err
+}

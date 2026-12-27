@@ -1,0 +1,278 @@
+package main
+
+import (
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/png"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/andreykaipov/goobs"
+	"github.com/gorilla/websocket"
+)
+
+func solid(c color.NRGBA) *image.NRGBA {
+	img := image.NewNRGBA(image.Rect(0, 0, 10, 10))
+	for i := 0; i < len(img.Pix); i += 4 {
+		img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = c.R, c.G, c.B, c.A
+	}
+	return img
+}
+
+var (
+	empty = solid(color.NRGBA{})
+	clip  = func() *image.NRGBA {
+		i := solid(color.NRGBA{255, 255, 255, 255})
+		i.SetNRGBA(0, 0, color.NRGBA{A: 255})
+		return i
+	}()
+)
+
+func feed(scores map[string]float32) *Feed {
+	return &Feed{detect: func(*image.NRGBA) (map[string]float32, error) { return scores, nil },
+		labels: map[string]bool{"porn": true}, threshold: 0.5, delay: 2 * time.Second}
+}
+
+func at(s float64) time.Time { return time.Unix(0, 0).Add(time.Duration(s * float64(time.Second))) }
+
+func TestIsEmpty(t *testing.T) {
+	if !isEmpty(empty) || isEmpty(clip) {
+		t.Fatal("isEmpty wrong")
+	}
+}
+
+func TestBlockThenUnblockAfterDelay(t *testing.T) {
+	f := feed(map[string]float32{"porn": 0.9})
+	steps := []struct {
+		t    float64
+		img  *image.NRGBA
+		want Action
+	}{
+		{0.0, clip, Block},
+		{0.3, clip, None},  // stays blocked, no re-trigger
+		{1.0, empty, None}, // flagged frame still in the delay buffer
+		{2.9, empty, Unblock},
+	}
+	for _, s := range steps {
+		if got, _, _ := f.Step(at(s.t), s.img); got != s.want {
+			t.Fatalf("t=%.1f: got %v want %v", s.t, got, s.want)
+		}
+	}
+}
+
+func TestRestoreLetsClipFinishThenDetectsAgain(t *testing.T) {
+	f := feed(map[string]float32{"porn": 0.9})
+	f.Step(at(0), clip)
+	f.Restore()
+	if got, _, _ := f.Step(at(0.3), clip); got != None {
+		t.Fatalf("restored clip re-blocked: %v", got)
+	}
+	f.Step(at(1), empty) // clip ended
+	if got, _, _ := f.Step(at(5), clip); got != Block {
+		t.Fatalf("next clip not checked: %v", got)
+	}
+}
+
+func TestIgnoresLowScoreAndOtherLabels(t *testing.T) {
+	f := feed(map[string]float32{"porn": 0.3, "neutral": 0.99})
+	if got, _, _ := f.Step(at(0), clip); got != None {
+		t.Fatalf("got %v", got)
+	}
+}
+
+// Compares against the original TFLite model run in Python (PIL NEAREST resize, /255) on the same image.
+func TestModelMatchesReference(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	lib, err := onnxruntimePath() // the embedded library, unpacked the way the app does it
+	if err != nil {
+		t.Fatal(err)
+	}
+	det, err := NewDetector(lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fh, _ := os.Open("testdata/astronaut.png")
+	img, err := png.Decode(fh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := det.Detect(toNRGBA(img))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want map[string]float32
+	raw, _ := os.ReadFile("testdata/astronaut.json")
+	json.Unmarshal(raw, &want)
+	for l, w := range want {
+		if math.Abs(float64(got[l]-w)) > 0.03 {
+			t.Errorf("%s: got %.3f, reference %.3f", l, got[l], w)
+		}
+	}
+	t.Logf("scores: %v", got)
+}
+
+func BenchmarkDetect(b *testing.B) {
+	b.Setenv("XDG_CONFIG_HOME", b.TempDir())
+	lib, err := onnxruntimePath()
+	if err != nil {
+		b.Fatal(err)
+	}
+	det, err := NewDetector(lib)
+	if err != nil {
+		b.Fatal(err)
+	}
+	img := image.NewNRGBA(image.Rect(0, 0, 640, 360))
+	for i := range img.Pix {
+		img.Pix[i] = uint8(i)
+	}
+	for b.Loop() {
+		det.Detect(img)
+	}
+}
+
+func TestFlaggedClassesAddUp(t *testing.T) {
+	f := feed(map[string]float32{"porn": 0.3, "hentai": 0.3, "neutral": 0.4})
+	f.labels["hentai"] = true
+	if got, _, _ := f.Step(at(0), clip); got != Block {
+		t.Fatalf("porn+hentai 0.6 not blocked: %v", got)
+	}
+}
+
+func TestOnnxruntimeUnpack(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // Linux; appDir() follows it
+	t.Setenv("APPDATA", os.Getenv("XDG_CONFIG_HOME"))
+	saved := ortLib
+	defer func() { ortLib = saved }()
+	ortLib = []byte("fake library")
+	p1, err := onnxruntimePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, _ := onnxruntimePath() // second start reuses the file
+	if got, _ := os.ReadFile(p1); p1 != p2 || string(got) != "fake library" {
+		t.Fatalf("p1=%s p2=%s content=%q", p1, p2, got)
+	}
+	ortLib = []byte("new version")
+	if p3, _ := onnxruntimePath(); p3 == p1 {
+		t.Fatal("new library reused the old file name")
+	}
+}
+
+// fakeOBS accepts every request except the kind named in fail, and records what it was sent.
+func fakeOBS(t *testing.T, fail string) (*goobs.Client, *[]string) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		c.WriteJSON(map[string]any{"op": 0, "d": map[string]any{"rpcVersion": 1}})
+		for {
+			var m struct {
+				Op int `json:"op"`
+				D  struct {
+					Type string          `json:"requestType"`
+					ID   string          `json:"requestId"`
+					Data json.RawMessage `json:"requestData"`
+				} `json:"d"`
+			}
+			if c.ReadJSON(&m) != nil {
+				return
+			}
+			if m.Op == 1 {
+				c.WriteJSON(map[string]any{"op": 2, "d": map[string]any{"negotiatedRpcVersion": 1}})
+				continue
+			}
+			got = append(got, m.D.Type+" "+string(m.D.Data))
+			code := 100 // success
+			if m.D.Type == fail {
+				code = 702
+			}
+			c.WriteJSON(map[string]any{"op": 7, "d": map[string]any{"requestType": m.D.Type, "requestId": m.D.ID,
+				"requestStatus": map[string]any{"result": code == 100, "code": code},
+				"responseData": map[string]any{"sceneItemId": 1, "inputMuted": false,
+					"sceneItemTransform": map[string]any{"sourceWidth": 800, "sourceHeight": 600}}}})
+		}
+	}))
+	t.Cleanup(srv.Close)
+	obs, err := goobs.New(strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { obs.Disconnect() })
+	return obs, &got
+}
+
+func TestBlockBlursOrElseHides(t *testing.T) {
+	for fail, wantVisible := range map[string]string{"": "true", "CreateSourceFilter": "false", "SetInputMute": "false"} {
+		obs, got := fakeOBS(t, fail)
+		f := &Feed{Cfg: FeedConfig{Scene: "Main", DelayedSource: "Delayed"}}
+		if err := (&App{obs: obs}).apply(f, Block, nil, ""); err != nil {
+			t.Fatalf("fail=%q: %v", fail, err)
+		}
+		if !slices.ContainsFunc(*got, func(r string) bool {
+			return strings.HasPrefix(r, "SetSceneItemEnabled") && strings.Contains(r, `"sceneItemEnabled":`+wantVisible)
+		}) {
+			t.Fatalf("fail=%q: want visible=%s, sent %v", fail, wantVisible, *got)
+		}
+		if f.muted != (fail == "") {
+			t.Fatalf("fail=%q: muted=%v", fail, f.muted)
+		}
+	}
+}
+
+// A photo on a white donation card with a dark border and a line of text, as Trakteer shows it.
+func TestRegionsFindPhotoOnCard(t *testing.T) {
+	fh, err := os.Open("testdata/astronaut.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fh.Close()
+	pic, err := png.Decode(fh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := image.NewNRGBA(image.Rect(0, 0, 640, 360))
+	fill := func(r image.Rectangle, c color.Color) {
+		draw.Draw(img, r, image.NewUniform(c), image.Point{}, draw.Src)
+	}
+	fill(image.Rect(10, 10, 450, 250), color.Black)
+	fill(image.Rect(12, 12, 448, 246), color.White)
+	for x := 30; x < 180; x += 6 {
+		fill(image.Rect(x, 222, x+3, 234), color.NRGBA{200, 0, 30, 255})
+	}
+	photo := image.Rect(170, 14, 290, 200)
+	draw.Draw(img, photo, pic, image.Pt(100, 0), draw.Src)
+	got := regions(img)
+	if len(got) > maxRegions || got[0].Bounds() != img.Bounds() {
+		t.Fatalf("got %d regions, first %v", len(got), got[0].Bounds())
+	}
+	for _, r := range got {
+		if b := r.Bounds(); b.In(photo.Inset(-3)) && photo.Inset(3).In(b) {
+			return
+		}
+	}
+	for _, r := range got {
+		t.Log(r.Bounds())
+	}
+	t.Fatal("photo not found")
+}
+
+func BenchmarkRegions(b *testing.B) {
+	img := image.NewNRGBA(image.Rect(0, 0, 640, 360))
+	for i := range img.Pix {
+		img.Pix[i] = uint8(i * i >> 8)
+	}
+	for b.Loop() {
+		regions(img)
+	}
+}
