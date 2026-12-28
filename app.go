@@ -39,6 +39,7 @@ type Settings struct {
 	OBSPort     int               `json:"obsPort"`
 	OBSPassword string            `json:"obsPassword"`
 	Threshold   float32           `json:"threshold"` // lower = stricter
+	Levels      int               `json:"levels"`    // 2 since the three levels moved up, see loadSettings
 	Delay       float64           `json:"delay"`     // seconds; must match the Dynamic Delay filter
 	Feeds       []FeedConfig      `json:"feeds"`
 	Links       map[string]string `json:"links"` // last overlay link per platform; secret, stays in settings.json
@@ -81,10 +82,16 @@ func appDir() string {
 }
 
 func loadSettings() Settings {
-	s := Settings{OBSHost: "localhost", OBSPort: 4455, Threshold: 0.45, Delay: 2.5}
+	s := Settings{OBSHost: "localhost", OBSPort: 4455, Threshold: 0.6, Delay: 2.5}
 	if raw, err := os.ReadFile(filepath.Join(appDir(), "settings.json")); err == nil {
 		json.Unmarshal(raw, &s)
+		if s.Levels < 2 { // saved by v0.1.1 or older: keep the level the user picked, not its old number
+			if t, ok := map[float32]float32{0.3: 0.45, 0.45: 0.6, 0.6: 0.75}[s.Threshold]; ok {
+				s.Threshold = t
+			}
+		}
 	}
+	s.Levels = 2
 	if s.OBSPassword == "" {
 		s.OBSPort, s.OBSPassword = obsWebsocketConfig(s.OBSPort)
 	}

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -173,6 +174,28 @@ func TestRegionsSkipNearCopies(t *testing.T) {
 	}
 	if got := regions(img); len(got) != 1 {
 		t.Fatalf("got %d regions, second %v", len(got), got[1].Bounds())
+	}
+}
+
+func TestOldSettingsKeepTheirLevel(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // Linux; appDir() follows it
+	for _, c := range []struct {
+		saved string
+		want  float32
+	}{
+		{`{"threshold": 0.3}`, 0.45}, {`{"threshold": 0.45}`, 0.6}, {`{"threshold": 0.6}`, 0.75}, {`{"threshold": 0.5}`, 0.5},
+		{`{"threshold": 0.45, "levels": 2}`, 0.45},
+	} {
+		os.MkdirAll(appDir(), 0o755)
+		os.WriteFile(filepath.Join(appDir(), "settings.json"), []byte(c.saved), 0o600)
+		s := loadSettings()
+		if s.Threshold != c.want {
+			t.Fatalf("%s: got %v want %v", c.saved, s.Threshold, c.want)
+		}
+		(&App{}).SaveSettings(s)
+		if again := loadSettings().Threshold; again != c.want {
+			t.Fatalf("%s: moved again to %v after saving", c.saved, again)
+		}
 	}
 }
 

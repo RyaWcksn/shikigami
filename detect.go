@@ -2,8 +2,10 @@ package main
 
 import (
 	_ "embed"
+	"hash/maphash"
 	"image"
 	"slices"
+	"unsafe"
 
 	ort "github.com/yalue/onnxruntime_go"
 )
@@ -21,6 +23,8 @@ type Detector struct {
 	sess *ort.AdvancedSession
 	in   *ort.Tensor[float32]
 	out  *ort.Tensor[float32]
+	seed maphash.Seed
+	last map[uint64]map[string]float32 // scores by picture
 }
 
 func NewDetector(libPath string) (*Detector, error) {
@@ -60,12 +64,18 @@ func NewDetector(libPath string) (*Detector, error) {
 		return nil, err
 	}
 	trimMemory()
-	return &Detector{sess, in, out}, nil
+	return &Detector{sess, in, out, maphash.MakeSeed(), map[uint64]map[string]float32{}}, nil
 }
 
-// Detect returns the probability of each class; they sum to 1.
+// Detect returns the probability of each class; they sum to 1. The same picture isn't scored twice:
+// next to a playing video, the donor's text and avatar stay the same.
 func (d *Detector) Detect(img *image.NRGBA) (map[string]float32, error) {
-	preprocess(img, d.in.GetData())
+	in := d.in.GetData()
+	preprocess(img, in)
+	key := maphash.Bytes(d.seed, unsafe.Slice((*byte)(unsafe.Pointer(&in[0])), len(in)*4))
+	if scores, ok := d.last[key]; ok {
+		return scores, nil
+	}
 	if err := d.sess.Run(); err != nil {
 		return nil, err
 	}
@@ -73,6 +83,10 @@ func (d *Detector) Detect(img *image.NRGBA) (map[string]float32, error) {
 	for i, l := range labels {
 		scores[l] = d.out.GetData()[i]
 	}
+	if len(d.last) >= 8*maxRegions {
+		clear(d.last)
+	}
+	d.last[key] = scores
 	return scores, nil
 }
 
