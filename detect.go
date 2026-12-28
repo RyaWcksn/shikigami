@@ -107,21 +107,27 @@ const (
 
 // regions returns the frame followed by the blocks inside it. A photo on a donation card is a small
 // part of the overlay, and the model misses it unless it sees the photo on its own.
+// Blocks nearly as big as the one they came from are split further but not scored: the same picture
+// cropped by 2 px is only another chance for a false alarm.
 // shortcut: only splits on flat backgrounds, use an object detector if patterned card themes hide photos.
 func regions(img *image.NRGBA) []*image.NRGBA {
 	queue := []image.Rectangle{img.Bounds()}
+	scored := []image.Rectangle{img.Bounds()} // for each in queue, the scored block it is in
+	out := []*image.NRGBA{img}
+	area := func(r image.Rectangle) int { return r.Dx() * r.Dy() }
 	for i := 0; i < len(queue) && len(queue) < maxRegions; i++ {
 		blocks := split(img, queue[i])
-		slices.SortFunc(blocks, func(a, b image.Rectangle) int { return b.Dx()*b.Dy() - a.Dx()*a.Dy() })
+		slices.SortFunc(blocks, func(a, b image.Rectangle) int { return area(b) - area(a) })
 		for _, b := range blocks {
 			if b != queue[i] && b.Dx() >= minRegion && b.Dy() >= minRegion && len(queue) < maxRegions {
-				queue = append(queue, b)
+				from := scored[i]
+				if area(b)*10 < area(from)*9 {
+					from = b
+					out = append(out, img.SubImage(b).(*image.NRGBA))
+				}
+				queue, scored = append(queue, b), append(scored, from)
 			}
 		}
-	}
-	out := make([]*image.NRGBA, len(queue))
-	for i, r := range queue {
-		out[i] = img.SubImage(r).(*image.NRGBA)
 	}
 	return out
 }

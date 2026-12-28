@@ -109,6 +109,73 @@ func TestSkipsAPictureOnlyWhenItWasScoredAsSafe(t *testing.T) {
 	want(3, "d", Unblock, true)
 }
 
+func TestBorderlineScoreNeedsTwoInARow(t *testing.T) {
+	score := float32(0)
+	f := feed(nil) // threshold 0.5
+	f.detect = func(*image.NRGBA) (map[string]float32, error) { return map[string]float32{"porn": score}, nil }
+	for i, s := range []struct {
+		score float32
+		img   *image.NRGBA
+		want  Action
+	}{
+		{0.66, media, None}, // one odd frame
+		{0.1, media, None},
+		{0.66, media, None},
+		{0, empty, None}, // the clip ended
+		{0.66, media, None},
+		{0.55, media, Block},
+	} {
+		score = s.score
+		if a, ok := f.StepUnchanged(at(float64(i)), "same"); ok && i == 5 {
+			t.Fatalf("a still picture never got its second score: %v", a)
+		}
+		if got, _, _ := f.Step(at(float64(i)), "same", s.img); got != s.want {
+			t.Fatalf("step %d: got %v want %v", i, got, s.want)
+		}
+	}
+	score, f = 0.9, feed(map[string]float32{"porn": 0.9})
+	if got, _, _ := f.Step(at(0), "", media); got != Block {
+		t.Fatal("a sure score must block at once")
+	}
+}
+
+func TestChecksSlowlyOnlyWhileEverythingIsEmpty(t *testing.T) {
+	f, g := feed(map[string]float32{"porn": 0.9}), feed(map[string]float32{"porn": 0})
+	a := &App{feeds: []*Feed{f, g}}
+	f.delay, g.delay = 2500*time.Millisecond, 2500*time.Millisecond
+	want := func(d time.Duration, when string) {
+		t.Helper()
+		if got := a.wait(); got != d {
+			t.Fatalf("%s: got %v want %v", when, got, d)
+		}
+	}
+	want(interval, "before the first check")
+	f.Step(at(0), "e", empty)
+	g.Step(at(0), "e", empty)
+	want(idleInterval, "both empty")
+	f.delay = time.Second
+	want(400*time.Millisecond, "short delay")
+	g.Step(at(1), "m", media)
+	want(interval, "one is playing")
+	g.Step(at(2), "e", empty)
+	f.Step(at(2), "m", media)
+	f.Step(at(3), "e", empty)
+	want(interval, "blocked clip still in the delay buffer")
+}
+
+func TestRegionsSkipNearCopies(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 640, 360)) // a clip with a 2 px border
+	draw.Draw(img, img.Bounds(), image.NewUniform(color.Black), image.Point{}, draw.Src)
+	for y := 2; y < 358; y++ {
+		for x := 2; x < 638; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{uint8(x * 7), uint8(y * 11), uint8(x * y), 255})
+		}
+	}
+	if got := regions(img); len(got) != 1 {
+		t.Fatalf("got %d regions, second %v", len(got), got[1].Bounds())
+	}
+}
+
 func TestIgnoresLowScoreAndOtherLabels(t *testing.T) {
 	f := feed(map[string]float32{"porn": 0.3, "neutral": 0.99})
 	if got, _, _ := f.Step(at(0), "", media); got != None {
@@ -169,6 +236,7 @@ func BenchmarkDetect(b *testing.B) {
 func TestFlaggedClassesAddUp(t *testing.T) {
 	f := feed(map[string]float32{"porn": 0.3, "hentai": 0.3, "neutral": 0.4})
 	f.labels["hentai"] = true
+	f.Step(at(0), "", media) // below sure, so the second one blocks
 	if got, _, _ := f.Step(at(0), "", media); got != Block {
 		t.Fatalf("porn+hentai 0.6 not blocked: %v", got)
 	}

@@ -62,7 +62,8 @@ takes well under 1 s, so that leaves a margin.
 ## Model
 Detection uses the MobileNetV2 classifier from [GantMan/nsfw_model](https://github.com/GantMan/nsfw_model)
 (MIT, see `third_party/nsfw_model-LICENSE.md`; keep that file with every copy of the app). It scores each frame as
-drawings, hentai, neutral, porn or sexy; a clip is blocked when porn + hentai reaches the chosen sensitivity.
+drawings, hentai, neutral, porn or sexy; a clip is blocked when porn + hentai reaches the chosen sensitivity:
+at once from 0.85, below that only when two checks in a row agree, so one odd video frame doesn't blur a clip.
 Photos inside a donation card are also scored on their own, because the model misses them when they are a small part
 of the frame. This needs a plain card background; a patterned theme can hide a photo from it.
 `nsfw_mobilenet_v2.onnx` was converted from `saved_model.tflite` in release 1.2.0:

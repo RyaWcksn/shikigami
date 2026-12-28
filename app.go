@@ -25,9 +25,10 @@ import (
 )
 
 const (
-	interval    = 250 * time.Millisecond // screenshot round
-	shotWidth   = 640.0
-	restartWait = 3 * time.Second
+	interval     = 250 * time.Millisecond // screenshot round while something is showing
+	idleInterval = time.Second            // and while every overlay is empty
+	shotWidth    = 640.0
+	restartWait  = 3 * time.Second
 )
 
 // "sexy" (swimwear, lingerie) is left out on purpose: it is usually allowed on stream.
@@ -322,7 +323,7 @@ func (a *App) watch(ctx context.Context, s Settings) error {
 			a.mu.Unlock()
 			return err
 		}
-		f.blocked, f.allowed, f.seen = false, false, ""
+		f.blocked, f.allowed, f.suspect, f.seen = false, false, false, ""
 		if err := a.apply(f, Unblock, nil, nil); err != nil {
 			a.mu.Unlock()
 			return err
@@ -338,9 +339,24 @@ func (a *App) watch(ctx context.Context, s Settings) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(interval - time.Since(t0)):
+		case <-time.After(a.wait() - time.Since(t0)):
 		}
 	}
+}
+
+// wait is the time between two rounds. A new clip must be noticed, scored twice and blurred
+// before it leaves the delay buffer, so a shorter delay also shortens the idle wait.
+func (a *App) wait() time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := idleInterval
+	for _, f := range a.feeds {
+		if !f.idle() {
+			return interval
+		}
+		d = min(d, f.delay*2/5)
+	}
+	return max(d, interval)
 }
 
 var hashSeed = maphash.MakeSeed()
