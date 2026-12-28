@@ -4,29 +4,42 @@
 package main
 
 import (
-	"embed"
 	"log"
+	"os"
+	"os/signal"
+	"syscall"
 
-	"github.com/wailsapp/wails/v2"
-	"github.com/wailsapp/wails/v2/pkg/options"
-	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+	"gioui.org/app"
+	"gioui.org/op"
 )
 
-//go:embed all:frontend/dist
-var assets embed.FS
-
 func main() {
-	app := NewApp()
-	err := wails.Run(&options.App{
-		Title:       "Shikigami",
-		Width:       980,
-		Height:      760,
-		AssetServer: &assetserver.Options{Assets: assets},
-		OnStartup:   app.startup,
-		OnShutdown:  app.shutdown,
-		Bind:        []any{app},
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
+	go func() {
+		w := new(app.Window)
+		w.Option(app.Title("Shikigami"), app.Size(980, 760), app.MinSize(420, 400))
+		a := NewApp()
+		// Clean up on Ctrl+C too, so no overlay stays blurred in OBS.
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		go func() { <-sig; a.Stop(); os.Exit(0) }()
+
+		u := newUI(a, w.Invalidate)
+		u.checkOBS()
+		var ops op.Ops
+		for {
+			switch e := w.Event().(type) {
+			case app.DestroyEvent:
+				a.Stop()
+				if e.Err != nil {
+					log.Fatal(e.Err)
+				}
+				os.Exit(0)
+			case app.FrameEvent:
+				gtx := app.NewContext(&ops, e)
+				u.layout(gtx)
+				e.Frame(gtx.Ops)
+			}
+		}
+	}()
+	app.Main()
 }

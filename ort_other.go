@@ -6,3 +6,5 @@ package main
 var ortLib []byte
 
 const ortName = "libonnxruntime.dylib"
+
+func trimMemory() { debug.FreeOSMemory() }

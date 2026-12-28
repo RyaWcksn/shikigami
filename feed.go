@@ -26,6 +26,8 @@ type Feed struct {
 	muted       bool // we muted the delayed copy, so unblocking must unmute it
 	allowed     bool // streamer pressed Restore: let this clip play until it ends
 	lastContent time.Time
+	seen        string // the last checked screenshot: a hash, or "" when it must be checked again
+	seenEmpty   bool
 }
 
 type Action int
@@ -36,20 +38,39 @@ const (
 	Unblock
 )
 
+// StepUnchanged answers for the same screenshot as last time, without decoding or scoring it
+// again. ok is false when it is new.
+func (f *Feed) StepUnchanged(now time.Time, hash string) (action Action, ok bool) {
+	if f.seen == "" || f.seen != hash {
+		return None, false
+	}
+	if f.seenEmpty {
+		return f.stepEmpty(now), true
+	}
+	f.lastContent = now
+	return None, true
+}
+
+func (f *Feed) stepEmpty(now time.Time) Action {
+	f.allowed = false
+	// Unblock only once the last flagged frame has left the delay buffer.
+	if f.blocked && now.Sub(f.lastContent) >= f.delay+500*time.Millisecond {
+		f.blocked = false
+		return Unblock
+	}
+	return None
+}
+
 // Step returns the action to take and, for Block, the labels that triggered it.
-func (f *Feed) Step(now time.Time, img *image.NRGBA) (Action, map[string]float32, error) {
+func (f *Feed) Step(now time.Time, hash string, img *image.NRGBA) (Action, map[string]float32, error) {
+	f.seen = "" // stays unset when scoring fails, so the picture is tried again
 	if isEmpty(img) {
-		f.allowed = false
-		// Unblock only once the last flagged frame has left the delay buffer.
-		if f.blocked && now.Sub(f.lastContent) >= f.delay+500*time.Millisecond {
-			f.blocked = false
-			return Unblock, nil, nil
-		}
-		return None, nil, nil
+		f.seen, f.seenEmpty = hash, true
+		return f.stepEmpty(now), nil, nil
 	}
 	f.lastContent = now
 	if f.blocked || f.allowed {
-		return None, nil, nil
+		return None, nil, nil // not scored, so not seen
 	}
 	for _, r := range regions(img) {
 		scores, err := f.detect(r)
@@ -68,21 +89,23 @@ func (f *Feed) Step(now time.Time, img *image.NRGBA) (Action, map[string]float32
 			return Block, hits, nil
 		}
 	}
+	f.seen, f.seenEmpty = hash, false
 	return None, nil, nil
 }
 
 // isEmpty: between clips the overlay is fully transparent (or one flat colour).
 func isEmpty(img *image.NRGBA) bool {
-	var n, sum, sq float64
+	var isum, isq uint64
 	transparent := true
 	for i := 0; i < len(img.Pix); i += 4 {
 		if img.Pix[i+3] != 0 {
 			transparent = false
 		}
 		for _, v := range img.Pix[i : i+3] {
-			n, sum, sq = n+1, sum+float64(v), sq+float64(v)*float64(v)
+			isum, isq = isum+uint64(v), isq+uint64(v)*uint64(v)
 		}
 	}
+	n, sum, sq := float64(len(img.Pix)/4*3), float64(isum), float64(isq)
 	mean := sum / n
 	return transparent || math.Sqrt(sq/n-mean*mean) < 2
 }

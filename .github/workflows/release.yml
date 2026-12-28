@@ -1,0 +1,32 @@
+# Every push or merge to main: test, build both packages, publish them as release v0.1.<run number>.
+name: Release
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write # create the release and its tag
+
+jobs:
+  release:
+    # The oldest runner: a Linux app built here also starts on newer distributions, not the other way round.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 p7zip-full pkg-config \
+            libwayland-dev libx11-dev libx11-xcb-dev libxkbcommon-x11-dev libxcursor-dev libxfixes-dev libegl1-mesa-dev libgles2-mesa-dev libffi-dev
+      - run: ./build.sh all
+      - run: go vet -tags novulkan ./... && go test -tags novulkan ./...
+      - run: cd dist && sha256sum shikigami-linux.tar.gz shikigami-windows.zip > SHA256SUMS.txt
+      # shortcut: always a v0.1.x test release, drop --prerelease and raise the version once Windows is tested
+      - run: >
+          gh release create "v0.1.$GITHUB_RUN_NUMBER" --target "$GITHUB_SHA" --prerelease --generate-notes
+          dist/shikigami-linux.tar.gz dist/shikigami-windows.zip dist/SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
