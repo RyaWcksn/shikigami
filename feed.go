@@ -28,7 +28,8 @@ type Feed struct {
 	lastContent time.Time
 	seen        string // the last checked screenshot: a hash, or "" when it must be checked again
 	seenEmpty   bool
-	suspect     bool // the last screenshot was over the threshold, but below sure
+	signal      *donations // nil when the platform has none
+	suspect     bool       // the last screenshot was over the threshold, but below sure
 }
 
 // sure blocks on one screenshot. A lower score over the threshold needs two in a row: single odd
@@ -36,6 +37,9 @@ type Feed struct {
 const sure = 0.85
 
 func (f *Feed) idle() bool { return f.seen != "" && f.seenEmpty && !f.blocked }
+
+// asleep: nothing is showing, and the platform will tell when that changes.
+func (f *Feed) asleep(now time.Time) bool { return f.idle() && f.signal.quiet(now) }
 
 type Action int
 

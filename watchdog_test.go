@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"image"
@@ -195,6 +196,80 @@ func TestOldSettingsKeepTheirLevel(t *testing.T) {
 		(&App{}).SaveSettings(s)
 		if again := loadSettings().Threshold; again != c.want {
 			t.Fatalf("%s: moved again to %v after saving", c.saved, again)
+		}
+	}
+}
+
+func TestTrakteerSignalWakesAndFallsBack(t *testing.T) {
+	msgs := make(chan string)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if q := r.URL.Query(); q.Get("token") != "secret" || q.Get("widget") != "alert-control" {
+			t.Errorf("wrong query")
+		}
+		c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for m := range msgs {
+			if m == "close" {
+				return
+			}
+			c.WriteMessage(websocket.TextMessage, []byte(m))
+		}
+	}))
+	defer srv.Close()
+	old := trakteerWS
+	defer func() { trakteerWS = old }()
+	trakteerWS = "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	wake := make(chan struct{}, 1)
+	f := feed(nil)
+	f.delay = 2500 * time.Millisecond
+	f.signal = &donations{wake: wake}
+	a := &App{feeds: []*Feed{f}}
+	f.Step(at(0), "e", empty)
+	if a.wait() != idleInterval {
+		t.Fatal("must look for itself until connected")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go f.signal.run(ctx, trakteerToken("https://overlay.trakteer.id/widget/media-share?token=secret&layer-name=x"))
+	awake := func(when string) {
+		t.Helper()
+		select {
+		case <-wake:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("not woken: %s", when)
+		}
+		if f.asleep(time.Now()) {
+			t.Fatalf("asleep: %s", when)
+		}
+	}
+	msgs <- `{"status":"authenticated"}`
+	awake("connected, a donation may have been missed")
+	later := time.Now().Add(stayAwake + time.Second)
+	if !f.asleep(later) {
+		t.Fatal("must sleep once it has been quiet for a while")
+	}
+	msgs <- `{"type":"media-share-queue:play","item":{"id":1}}`
+	awake("donation")
+	f.Step(at(1), "m", media)
+	if f.asleep(later) {
+		t.Fatal("must not sleep while something is showing")
+	}
+	f.Step(at(2), "e", empty)
+	msgs <- "close"
+	awake("connection lost")
+	if f.asleep(later) || a.wait() != idleInterval {
+		t.Fatal("must look for itself when the connection is lost")
+	}
+	msgs <- `{"status":"authenticated"}`
+	awake("connected again")
+
+	for _, link := range []string{"https://saweria.co/widgets/alert?token=secret", "https://stream.trakteer.id/notification/index.html?token=secret", ""} {
+		if trakteerToken(link) != "" {
+			t.Fatalf("token taken from %q", link)
 		}
 	}
 }

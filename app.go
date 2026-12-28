@@ -336,6 +336,28 @@ func (a *App) watch(ctx context.Context, s Settings) error {
 			return err
 		}
 	}
+	wake := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	signals := map[string]*donations{}
+	for _, f := range a.feeds {
+		f.signal = nil
+		in, err := obs.Inputs.GetInputSettings(inputs.NewGetInputSettingsParams().WithInputName(f.Cfg.RawSource))
+		if err != nil {
+			a.mu.Unlock()
+			return err
+		}
+		link, _ := in.InputSettings["url"].(string)
+		token := trakteerToken(link)
+		if token == "" {
+			continue
+		}
+		if signals[token] == nil {
+			signals[token] = &donations{wake: wake}
+			go signals[token].run(ctx, token)
+		}
+		f.signal = signals[token]
+	}
 	a.mu.Unlock()
 	a.status("running", "Watching")
 	for {
@@ -346,6 +368,7 @@ func (a *App) watch(ctx context.Context, s Settings) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-wake:
 		case <-time.After(a.wait() - time.Since(t0)):
 		}
 	}
@@ -356,12 +379,15 @@ func (a *App) watch(ctx context.Context, s Settings) error {
 func (a *App) wait() time.Duration {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	d := idleInterval
+	d, now := aliveCheck, time.Now()
 	for _, f := range a.feeds {
-		if !f.idle() {
+		switch {
+		case f.asleep(now):
+		case !f.idle():
 			return interval
+		default:
+			d = min(d, idleInterval, f.delay*2/5)
 		}
-		d = min(d, f.delay*2/5)
 	}
 	return max(d, interval)
 }
@@ -371,7 +397,12 @@ var hashSeed = maphash.MakeSeed()
 func (a *App) round() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	now, looked := time.Now(), false
 	for _, f := range a.feeds {
+		if f.asleep(now) {
+			continue
+		}
+		looked = true
 		raw, err := a.shots.shot(f.Cfg.RawSource)
 		if err != nil && err != errNoPicture {
 			return fmt.Errorf("screenshot of %q failed: %w", f.Cfg.RawSource, err)
@@ -405,6 +436,10 @@ func (a *App) round() error {
 				return err
 			}
 		}
+	}
+	if !looked { // OBS may have been closed meanwhile
+		_, err := a.obs.General.GetVersion()
+		return err
 	}
 	return nil
 }

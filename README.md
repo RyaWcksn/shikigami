@@ -2,7 +2,9 @@
 
 Viewers see each media share overlay 2.5 s late. The app watches the
 undelayed copy and, when it detects porn or hentai, blurs and mutes the delayed one before viewers see it.
-It restores the overlay once the clip ends. Everything runs on your PC; nothing is sent anywhere.
+It restores the overlay once the clip ends. Checking happens on your PC; no picture, donation or usage data is sent anywhere.
+With a Trakteer 2.0 link, the app also connects to Trakteer with the token in that link, as the overlay in OBS does, to hear
+when a donation comes in. Until then it takes no screenshots. Without that connection, and for other platforms, it takes one a second.
 
 ## Step 1: platform settings (do this first, no code)
 In each dashboard (Saweria, Trakteer, Tako), open the media share settings and:
