@@ -2,7 +2,9 @@
 
 Viewers see each media share overlay 2.5 s late. The app watches the
 undelayed copy and, when it detects porn or hentai, blurs and mutes the delayed one before viewers see it.
-It restores the overlay once the clip ends. Everything runs on your PC; nothing is sent anywhere.
+It restores the overlay once the clip ends. Checking happens on your PC; no picture, donation or usage data is sent anywhere.
+With a Trakteer 2.0 link, the app also connects to Trakteer with the token in that link, as the overlay in OBS does, to hear
+when a donation comes in. Until then it takes no screenshots. Without that connection, and for other platforms, it takes one a second.
 
 ## Step 1: platform settings (do this first, no code)
 In each dashboard (Saweria, Trakteer, Tako), open the media share settings and:
@@ -62,7 +64,8 @@ takes well under 1 s, so that leaves a margin.
 ## Model
 Detection uses the MobileNetV2 classifier from [GantMan/nsfw_model](https://github.com/GantMan/nsfw_model)
 (MIT, see `third_party/nsfw_model-LICENSE.md`; keep that file with every copy of the app). It scores each frame as
-drawings, hentai, neutral, porn or sexy; a clip is blocked when porn + hentai reaches the chosen sensitivity.
+drawings, hentai, neutral, porn or sexy; a clip is blocked when porn + hentai reaches the chosen sensitivity:
+at once from 0.85, below that only when two checks in a row agree, so one odd video frame doesn't blur a clip.
 Photos inside a donation card are also scored on their own, because the model misses them when they are a small part
 of the frame. This needs a plain card background; a patterned theme can hide a photo from it.
 `nsfw_mobilenet_v2.onnx` was converted from `saved_model.tflite` in release 1.2.0:

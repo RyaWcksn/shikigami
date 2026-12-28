@@ -25,9 +25,10 @@ import (
 )
 
 const (
-	interval    = 250 * time.Millisecond // screenshot round
-	shotWidth   = 640.0
-	restartWait = 3 * time.Second
+	interval     = 250 * time.Millisecond // screenshot round while something is showing
+	idleInterval = time.Second            // and while every overlay is empty
+	shotWidth    = 640.0
+	restartWait  = 3 * time.Second
 )
 
 // "sexy" (swimwear, lingerie) is left out on purpose: it is usually allowed on stream.
@@ -38,6 +39,7 @@ type Settings struct {
 	OBSPort     int               `json:"obsPort"`
 	OBSPassword string            `json:"obsPassword"`
 	Threshold   float32           `json:"threshold"` // lower = stricter
+	Levels      int               `json:"levels"`    // 2 since the three levels moved up, see loadSettings
 	Delay       float64           `json:"delay"`     // seconds; must match the Dynamic Delay filter
 	Feeds       []FeedConfig      `json:"feeds"`
 	Links       map[string]string `json:"links"` // last overlay link per platform; secret, stays in settings.json
@@ -80,10 +82,16 @@ func appDir() string {
 }
 
 func loadSettings() Settings {
-	s := Settings{OBSHost: "localhost", OBSPort: 4455, Threshold: 0.45, Delay: 2.5}
+	s := Settings{OBSHost: "localhost", OBSPort: 4455, Threshold: 0.6, Delay: 2.5}
 	if raw, err := os.ReadFile(filepath.Join(appDir(), "settings.json")); err == nil {
 		json.Unmarshal(raw, &s)
+		if s.Levels < 2 { // saved by v0.1.1 or older: keep the level the user picked, not its old number
+			if t, ok := map[float32]float32{0.3: 0.45, 0.45: 0.6, 0.6: 0.75}[s.Threshold]; ok {
+				s.Threshold = t
+			}
+		}
 	}
+	s.Levels = 2
 	if s.OBSPassword == "" {
 		s.OBSPort, s.OBSPassword = obsWebsocketConfig(s.OBSPort)
 	}
@@ -322,11 +330,33 @@ func (a *App) watch(ctx context.Context, s Settings) error {
 			a.mu.Unlock()
 			return err
 		}
-		f.blocked, f.allowed, f.seen = false, false, ""
+		f.blocked, f.allowed, f.suspect, f.seen = false, false, false, ""
 		if err := a.apply(f, Unblock, nil, nil); err != nil {
 			a.mu.Unlock()
 			return err
 		}
+	}
+	wake := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	signals := map[string]*donations{}
+	for _, f := range a.feeds {
+		f.signal = nil
+		in, err := obs.Inputs.GetInputSettings(inputs.NewGetInputSettingsParams().WithInputName(f.Cfg.RawSource))
+		if err != nil {
+			a.mu.Unlock()
+			return err
+		}
+		link, _ := in.InputSettings["url"].(string)
+		token := trakteerToken(link)
+		if token == "" {
+			continue
+		}
+		if signals[token] == nil {
+			signals[token] = &donations{wake: wake}
+			go signals[token].run(ctx, token)
+		}
+		f.signal = signals[token]
 	}
 	a.mu.Unlock()
 	a.status("running", "Watching")
@@ -338,9 +368,28 @@ func (a *App) watch(ctx context.Context, s Settings) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(interval - time.Since(t0)):
+		case <-wake:
+		case <-time.After(a.wait() - time.Since(t0)):
 		}
 	}
+}
+
+// wait is the time between two rounds. A new clip must be noticed, scored twice and blurred
+// before it leaves the delay buffer, so a shorter delay also shortens the idle wait.
+func (a *App) wait() time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d, now := aliveCheck, time.Now()
+	for _, f := range a.feeds {
+		switch {
+		case f.asleep(now):
+		case !f.idle():
+			return interval
+		default:
+			d = min(d, idleInterval, f.delay*2/5)
+		}
+	}
+	return max(d, interval)
 }
 
 var hashSeed = maphash.MakeSeed()
@@ -348,7 +397,12 @@ var hashSeed = maphash.MakeSeed()
 func (a *App) round() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	now, looked := time.Now(), false
 	for _, f := range a.feeds {
+		if f.asleep(now) {
+			continue
+		}
+		looked = true
 		raw, err := a.shots.shot(f.Cfg.RawSource)
 		if err != nil && err != errNoPicture {
 			return fmt.Errorf("screenshot of %q failed: %w", f.Cfg.RawSource, err)
@@ -382,6 +436,10 @@ func (a *App) round() error {
 				return err
 			}
 		}
+	}
+	if !looked { // OBS may have been closed meanwhile
+		_, err := a.obs.General.GetVersion()
+		return err
 	}
 	return nil
 }

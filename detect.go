@@ -2,8 +2,10 @@ package main
 
 import (
 	_ "embed"
+	"hash/maphash"
 	"image"
 	"slices"
+	"unsafe"
 
 	ort "github.com/yalue/onnxruntime_go"
 )
@@ -21,6 +23,8 @@ type Detector struct {
 	sess *ort.AdvancedSession
 	in   *ort.Tensor[float32]
 	out  *ort.Tensor[float32]
+	seed maphash.Seed
+	last map[uint64]map[string]float32 // scores by picture
 }
 
 func NewDetector(libPath string) (*Detector, error) {
@@ -60,12 +64,18 @@ func NewDetector(libPath string) (*Detector, error) {
 		return nil, err
 	}
 	trimMemory()
-	return &Detector{sess, in, out}, nil
+	return &Detector{sess, in, out, maphash.MakeSeed(), map[uint64]map[string]float32{}}, nil
 }
 
-// Detect returns the probability of each class; they sum to 1.
+// Detect returns the probability of each class; they sum to 1. The same picture isn't scored twice:
+// next to a playing video, the donor's text and avatar stay the same.
 func (d *Detector) Detect(img *image.NRGBA) (map[string]float32, error) {
-	preprocess(img, d.in.GetData())
+	in := d.in.GetData()
+	preprocess(img, in)
+	key := maphash.Bytes(d.seed, unsafe.Slice((*byte)(unsafe.Pointer(&in[0])), len(in)*4))
+	if scores, ok := d.last[key]; ok {
+		return scores, nil
+	}
 	if err := d.sess.Run(); err != nil {
 		return nil, err
 	}
@@ -73,6 +83,10 @@ func (d *Detector) Detect(img *image.NRGBA) (map[string]float32, error) {
 	for i, l := range labels {
 		scores[l] = d.out.GetData()[i]
 	}
+	if len(d.last) >= 8*maxRegions {
+		clear(d.last)
+	}
+	d.last[key] = scores
 	return scores, nil
 }
 
@@ -107,21 +121,27 @@ const (
 
 // regions returns the frame followed by the blocks inside it. A photo on a donation card is a small
 // part of the overlay, and the model misses it unless it sees the photo on its own.
+// Blocks nearly as big as the one they came from are split further but not scored: the same picture
+// cropped by 2 px is only another chance for a false alarm.
 // shortcut: only splits on flat backgrounds, use an object detector if patterned card themes hide photos.
 func regions(img *image.NRGBA) []*image.NRGBA {
 	queue := []image.Rectangle{img.Bounds()}
+	scored := []image.Rectangle{img.Bounds()} // for each in queue, the scored block it is in
+	out := []*image.NRGBA{img}
+	area := func(r image.Rectangle) int { return r.Dx() * r.Dy() }
 	for i := 0; i < len(queue) && len(queue) < maxRegions; i++ {
 		blocks := split(img, queue[i])
-		slices.SortFunc(blocks, func(a, b image.Rectangle) int { return b.Dx()*b.Dy() - a.Dx()*a.Dy() })
+		slices.SortFunc(blocks, func(a, b image.Rectangle) int { return area(b) - area(a) })
 		for _, b := range blocks {
 			if b != queue[i] && b.Dx() >= minRegion && b.Dy() >= minRegion && len(queue) < maxRegions {
-				queue = append(queue, b)
+				from := scored[i]
+				if area(b)*10 < area(from)*9 {
+					from = b
+					out = append(out, img.SubImage(b).(*image.NRGBA))
+				}
+				queue, scored = append(queue, b), append(scored, from)
 			}
 		}
-	}
-	out := make([]*image.NRGBA, len(queue))
-	for i, r := range queue {
-		out[i] = img.SubImage(r).(*image.NRGBA)
 	}
 	return out
 }

@@ -46,8 +46,8 @@ func TestWindowSavesStrictnessAndLocksWhileRunning(t *testing.T) {
 	const strict, relaxed = "Strict: catches more, may blur safe clips", "Relaxed: fewest mistakes, may miss more"
 
 	click(strict)
-	if got := loadSettings().Threshold; got != 0.3 {
-		t.Fatalf("saved threshold %v, want 0.3", got)
+	if got := loadSettings().Threshold; got != 0.45 {
+		t.Fatalf("saved threshold %v, want 0.45", got)
 	}
 	click("Start protection") // no overlay yet
 	if u.running || u.busy || u.toast == "" {
@@ -55,7 +55,7 @@ func TestWindowSavesStrictnessAndLocksWhileRunning(t *testing.T) {
 	}
 	u.app.onStatus("running", "")
 	click(relaxed)
-	if got := loadSettings().Threshold; got != 0.3 {
+	if got := loadSettings().Threshold; got != 0.45 {
 		t.Fatalf("settings changed to %v while protection was on", got)
 	}
 }

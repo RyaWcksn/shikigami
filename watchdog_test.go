@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"image"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -109,6 +111,169 @@ func TestSkipsAPictureOnlyWhenItWasScoredAsSafe(t *testing.T) {
 	want(3, "d", Unblock, true)
 }
 
+func TestBorderlineScoreNeedsTwoInARow(t *testing.T) {
+	score := float32(0)
+	f := feed(nil) // threshold 0.5
+	f.detect = func(*image.NRGBA) (map[string]float32, error) { return map[string]float32{"porn": score}, nil }
+	for i, s := range []struct {
+		score float32
+		img   *image.NRGBA
+		want  Action
+	}{
+		{0.66, media, None}, // one odd frame
+		{0.1, media, None},
+		{0.66, media, None},
+		{0, empty, None}, // the clip ended
+		{0.66, media, None},
+		{0.55, media, Block},
+	} {
+		score = s.score
+		if a, ok := f.StepUnchanged(at(float64(i)), "same"); ok && i == 5 {
+			t.Fatalf("a still picture never got its second score: %v", a)
+		}
+		if got, _, _ := f.Step(at(float64(i)), "same", s.img); got != s.want {
+			t.Fatalf("step %d: got %v want %v", i, got, s.want)
+		}
+	}
+	score, f = 0.9, feed(map[string]float32{"porn": 0.9})
+	if got, _, _ := f.Step(at(0), "", media); got != Block {
+		t.Fatal("a sure score must block at once")
+	}
+}
+
+func TestChecksSlowlyOnlyWhileEverythingIsEmpty(t *testing.T) {
+	f, g := feed(map[string]float32{"porn": 0.9}), feed(map[string]float32{"porn": 0})
+	a := &App{feeds: []*Feed{f, g}}
+	f.delay, g.delay = 2500*time.Millisecond, 2500*time.Millisecond
+	want := func(d time.Duration, when string) {
+		t.Helper()
+		if got := a.wait(); got != d {
+			t.Fatalf("%s: got %v want %v", when, got, d)
+		}
+	}
+	want(interval, "before the first check")
+	f.Step(at(0), "e", empty)
+	g.Step(at(0), "e", empty)
+	want(idleInterval, "both empty")
+	f.delay = time.Second
+	want(400*time.Millisecond, "short delay")
+	g.Step(at(1), "m", media)
+	want(interval, "one is playing")
+	g.Step(at(2), "e", empty)
+	f.Step(at(2), "m", media)
+	f.Step(at(3), "e", empty)
+	want(interval, "blocked clip still in the delay buffer")
+}
+
+func TestRegionsSkipNearCopies(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 640, 360)) // a clip with a 2 px border
+	draw.Draw(img, img.Bounds(), image.NewUniform(color.Black), image.Point{}, draw.Src)
+	for y := 2; y < 358; y++ {
+		for x := 2; x < 638; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{uint8(x * 7), uint8(y * 11), uint8(x * y), 255})
+		}
+	}
+	if got := regions(img); len(got) != 1 {
+		t.Fatalf("got %d regions, second %v", len(got), got[1].Bounds())
+	}
+}
+
+func TestOldSettingsKeepTheirLevel(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // Linux; appDir() follows it
+	for _, c := range []struct {
+		saved string
+		want  float32
+	}{
+		{`{"threshold": 0.3}`, 0.45}, {`{"threshold": 0.45}`, 0.6}, {`{"threshold": 0.6}`, 0.75}, {`{"threshold": 0.5}`, 0.5},
+		{`{"threshold": 0.45, "levels": 2}`, 0.45},
+	} {
+		os.MkdirAll(appDir(), 0o755)
+		os.WriteFile(filepath.Join(appDir(), "settings.json"), []byte(c.saved), 0o600)
+		s := loadSettings()
+		if s.Threshold != c.want {
+			t.Fatalf("%s: got %v want %v", c.saved, s.Threshold, c.want)
+		}
+		(&App{}).SaveSettings(s)
+		if again := loadSettings().Threshold; again != c.want {
+			t.Fatalf("%s: moved again to %v after saving", c.saved, again)
+		}
+	}
+}
+
+func TestTrakteerSignalWakesAndFallsBack(t *testing.T) {
+	msgs := make(chan string)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if q := r.URL.Query(); q.Get("token") != "secret" || q.Get("widget") != "alert-control" {
+			t.Errorf("wrong query")
+		}
+		c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for m := range msgs {
+			if m == "close" {
+				return
+			}
+			c.WriteMessage(websocket.TextMessage, []byte(m))
+		}
+	}))
+	defer srv.Close()
+	old := trakteerWS
+	defer func() { trakteerWS = old }()
+	trakteerWS = "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	wake := make(chan struct{}, 1)
+	f := feed(nil)
+	f.delay = 2500 * time.Millisecond
+	f.signal = &donations{wake: wake}
+	a := &App{feeds: []*Feed{f}}
+	f.Step(at(0), "e", empty)
+	if a.wait() != idleInterval {
+		t.Fatal("must look for itself until connected")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go f.signal.run(ctx, trakteerToken("https://overlay.trakteer.id/widget/media-share?token=secret&layer-name=x"))
+	awake := func(when string) {
+		t.Helper()
+		select {
+		case <-wake:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("not woken: %s", when)
+		}
+		if f.asleep(time.Now()) {
+			t.Fatalf("asleep: %s", when)
+		}
+	}
+	msgs <- `{"status":"authenticated"}`
+	awake("connected, a donation may have been missed")
+	later := time.Now().Add(stayAwake + time.Second)
+	if !f.asleep(later) {
+		t.Fatal("must sleep once it has been quiet for a while")
+	}
+	msgs <- `{"type":"media-share-queue:play","item":{"id":1}}`
+	awake("donation")
+	f.Step(at(1), "m", media)
+	if f.asleep(later) {
+		t.Fatal("must not sleep while something is showing")
+	}
+	f.Step(at(2), "e", empty)
+	msgs <- "close"
+	awake("connection lost")
+	if f.asleep(later) || a.wait() != idleInterval {
+		t.Fatal("must look for itself when the connection is lost")
+	}
+	msgs <- `{"status":"authenticated"}`
+	awake("connected again")
+
+	for _, link := range []string{"https://saweria.co/widgets/alert?token=secret", "https://stream.trakteer.id/notification/index.html?token=secret", ""} {
+		if trakteerToken(link) != "" {
+			t.Fatalf("token taken from %q", link)
+		}
+	}
+}
+
 func TestIgnoresLowScoreAndOtherLabels(t *testing.T) {
 	f := feed(map[string]float32{"porn": 0.3, "neutral": 0.99})
 	if got, _, _ := f.Step(at(0), "", media); got != None {
@@ -169,6 +334,7 @@ func BenchmarkDetect(b *testing.B) {
 func TestFlaggedClassesAddUp(t *testing.T) {
 	f := feed(map[string]float32{"porn": 0.3, "hentai": 0.3, "neutral": 0.4})
 	f.labels["hentai"] = true
+	f.Step(at(0), "", media) // below sure, so the second one blocks
 	if got, _, _ := f.Step(at(0), "", media); got != Block {
 		t.Fatalf("porn+hentai 0.6 not blocked: %v", got)
 	}

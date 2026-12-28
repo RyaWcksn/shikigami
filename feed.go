@@ -28,7 +28,18 @@ type Feed struct {
 	lastContent time.Time
 	seen        string // the last checked screenshot: a hash, or "" when it must be checked again
 	seenEmpty   bool
+	signal      *donations // nil when the platform has none
+	suspect     bool       // the last screenshot was over the threshold, but below sure
 }
+
+// sure blocks on one screenshot. A lower score over the threshold needs two in a row: single odd
+// video frames of cats scored up to 0.66, real NSFW donations 0.95 and more.
+const sure = 0.85
+
+func (f *Feed) idle() bool { return f.seen != "" && f.seenEmpty && !f.blocked }
+
+// asleep: nothing is showing, and the platform will tell when that changes.
+func (f *Feed) asleep(now time.Time) bool { return f.idle() && f.signal.quiet(now) }
 
 type Action int
 
@@ -52,7 +63,7 @@ func (f *Feed) StepUnchanged(now time.Time, hash string) (action Action, ok bool
 }
 
 func (f *Feed) stepEmpty(now time.Time) Action {
-	f.allowed = false
+	f.allowed, f.suspect = false, false
 	// Unblock only once the last flagged frame has left the delay buffer.
 	if f.blocked && now.Sub(f.lastContent) >= f.delay+500*time.Millisecond {
 		f.blocked = false
@@ -72,6 +83,7 @@ func (f *Feed) Step(now time.Time, hash string, img *image.NRGBA) (Action, map[s
 	if f.blocked || f.allowed {
 		return None, nil, nil // not scored, so not seen
 	}
+	over := false
 	for _, r := range regions(img) {
 		scores, err := f.detect(r)
 		if err != nil {
@@ -84,10 +96,15 @@ func (f *Feed) Step(now time.Time, hash string, img *image.NRGBA) (Action, map[s
 				hits[l], total = s, total+s
 			}
 		}
-		if total >= f.threshold {
-			f.blocked = true
+		if total >= sure || total >= f.threshold && f.suspect {
+			f.blocked, f.suspect = true, false
 			return Block, hits, nil
 		}
+		over = over || total >= f.threshold
+	}
+	f.suspect = over
+	if over {
+		return None, nil, nil // not seen, so a still picture gets its second score too
 	}
 	f.seen, f.seenEmpty = hash, false
 	return None, nil, nil

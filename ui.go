@@ -123,8 +123,8 @@ func newUI(a *App, redraw func()) *ui {
 	u.host.SetText(u.s.OBSHost)
 	u.port.SetText(strconv.Itoa(u.s.OBSPort))
 	u.password.SetText(u.s.OBSPassword)
-	u.sens.Value = "0.45"
-	for _, v := range []string{"0.6", "0.3"} {
+	u.sens.Value = "0.6"
+	for _, v := range []string{"0.75", "0.45"} {
 		if f, _ := strconv.ParseFloat(v, 32); float32(f) == u.s.Threshold {
 			u.sens.Value = v
 		}
@@ -527,9 +527,9 @@ func (u *ui) stepStrict(gtx C) D {
 		u.trySave()
 	}
 	return column(gtx, u.bold(15, textColor, "3. How strict should it be?"),
-		u.radio(&u.sens, "0.6", "Relaxed: fewest mistakes, may miss more"),
-		u.radio(&u.sens, "0.45", "Balanced: best for most streamers"),
-		u.radio(&u.sens, "0.3", "Strict: catches more, may blur safe clips"))
+		u.radio(&u.sens, "0.75", "Relaxed: fewest mistakes, may miss more"),
+		u.radio(&u.sens, "0.6", "Balanced: best for most streamers"),
+		u.radio(&u.sens, "0.45", "Strict: catches more, may blur safe clips"))
 }
 
 func (u *ui) stepAdvanced(gtx C) D {
