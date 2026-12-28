@@ -28,6 +28,9 @@ func NewDetector(libPath string) (*Detector, error) {
 	if err := ort.InitializeEnvironment(); err != nil {
 		return nil, err
 	}
+	if err := ort.DisableTelemetry(); err != nil { // on by default in Microsoft's Windows build
+		return nil, err
+	}
 	in, err := ort.NewEmptyTensor[float32](ort.NewShape(1, size, size, 3))
 	if err != nil {
 		return nil, err
@@ -44,7 +47,9 @@ func NewDetector(libPath string) (*Detector, error) {
 	}
 	defer opts.Destroy()
 	for _, e := range []error{opts.SetIntraOpNumThreads(1), opts.SetInterOpNumThreads(1),
-		opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0")} {
+		opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0"),
+		// Without its memory pool, and with trimMemory below, the detector needs 38 MB instead of 62, at the same speed.
+		opts.SetCpuMemArena(false)} {
 		if e != nil {
 			return nil, e
 		}
@@ -54,6 +59,7 @@ func NewDetector(libPath string) (*Detector, error) {
 	if err != nil {
 		return nil, err
 	}
+	trimMemory()
 	return &Detector{sess, in, out}, nil
 }
 
@@ -148,27 +154,30 @@ func runs(from, to int, empty func(int) bool) (out [][2]int) {
 
 // flat allows 3% other pixels, so a card's thin border or shadow doesn't join everything together.
 func flat(img *image.NRGBA, r image.Rectangle, bg [4]uint8) bool {
-	other := 0
+	left := 3 * r.Dx() * r.Dy() / 100
 	for y := r.Min.Y; y < r.Max.Y; y++ {
 		for x := r.Min.X; x < r.Max.X; x++ {
 			p := pixel(img, x, y)
 			for c := range p {
 				if max(p[c], bg[c])-min(p[c], bg[c]) > 16 {
-					other++
+					if left == 0 {
+						return false
+					}
+					left--
 					break
 				}
 			}
 		}
 	}
-	return other*100 <= 3*r.Dx()*r.Dy()
+	return true
 }
 
 func background(img *image.NRGBA, r image.Rectangle) (bg [4]uint8) {
-	count, best := map[[4]uint8]int{}, 0
+	count, best := make([]int32, 1<<16), int32(0) // by the top 4 bits of each channel
 	for y := r.Min.Y; y < r.Max.Y; y += 2 {
 		for x := r.Min.X; x < r.Max.X; x += 2 {
 			p := pixel(img, x, y)
-			k := [4]uint8{p[0] >> 4, p[1] >> 4, p[2] >> 4, p[3] >> 4}
+			k := int(p[0]>>4)<<12 | int(p[1]>>4)<<8 | int(p[2]>>4)<<4 | int(p[3]>>4)
 			count[k]++
 			if count[k] > best {
 				best, bg = count[k], p

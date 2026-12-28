@@ -2,15 +2,18 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/draw"
 	"image/png"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +32,7 @@ func solid(c color.NRGBA) *image.NRGBA {
 
 var (
 	empty = solid(color.NRGBA{})
-	clip  = func() *image.NRGBA {
+	media = func() *image.NRGBA {
 		i := solid(color.NRGBA{255, 255, 255, 255})
 		i.SetNRGBA(0, 0, color.NRGBA{A: 255})
 		return i
@@ -44,7 +47,7 @@ func feed(scores map[string]float32) *Feed {
 func at(s float64) time.Time { return time.Unix(0, 0).Add(time.Duration(s * float64(time.Second))) }
 
 func TestIsEmpty(t *testing.T) {
-	if !isEmpty(empty) || isEmpty(clip) {
+	if !isEmpty(empty) || isEmpty(media) {
 		t.Fatal("isEmpty wrong")
 	}
 }
@@ -56,13 +59,13 @@ func TestBlockThenUnblockAfterDelay(t *testing.T) {
 		img  *image.NRGBA
 		want Action
 	}{
-		{0.0, clip, Block},
-		{0.3, clip, None},  // stays blocked, no re-trigger
+		{0.0, media, Block},
+		{0.3, media, None}, // stays blocked, no re-trigger
 		{1.0, empty, None}, // flagged frame still in the delay buffer
 		{2.9, empty, Unblock},
 	}
 	for _, s := range steps {
-		if got, _, _ := f.Step(at(s.t), s.img); got != s.want {
+		if got, _, _ := f.Step(at(s.t), "", s.img); got != s.want {
 			t.Fatalf("t=%.1f: got %v want %v", s.t, got, s.want)
 		}
 	}
@@ -70,20 +73,45 @@ func TestBlockThenUnblockAfterDelay(t *testing.T) {
 
 func TestRestoreLetsClipFinishThenDetectsAgain(t *testing.T) {
 	f := feed(map[string]float32{"porn": 0.9})
-	f.Step(at(0), clip)
+	f.Step(at(0), "", media)
 	f.Restore()
-	if got, _, _ := f.Step(at(0.3), clip); got != None {
+	if got, _, _ := f.Step(at(0.3), "", media); got != None {
 		t.Fatalf("restored clip re-blocked: %v", got)
 	}
-	f.Step(at(1), empty) // clip ended
-	if got, _, _ := f.Step(at(5), clip); got != Block {
+	f.Step(at(1), "", empty) // clip ended
+	if got, _, _ := f.Step(at(5), "", media); got != Block {
 		t.Fatalf("next clip not checked: %v", got)
 	}
 }
 
+func TestSkipsAPictureOnlyWhenItWasScoredAsSafe(t *testing.T) {
+	f := feed(map[string]float32{"porn": 0})
+	want := func(s float64, hash string, action Action, ok bool) {
+		t.Helper()
+		if a, o := f.StepUnchanged(at(s), hash); a != action || o != ok {
+			t.Fatalf("t=%.0f %q: got %v %v, want %v %v", s, hash, a, o, action, ok)
+		}
+	}
+	want(0, "a", None, false)
+	f.Step(at(0), "a", media)
+	want(0, "a", None, true)
+	want(0, "b", None, false)
+	f.detect = func(*image.NRGBA) (map[string]float32, error) { return nil, errors.New("broken") }
+	f.Step(at(0), "a", media)
+	want(0, "a", None, false) // must be tried again after an error
+
+	// A blocked clip still ends when the empty overlay repeats.
+	f.detect = func(*image.NRGBA) (map[string]float32, error) { return map[string]float32{"porn": 1}, nil }
+	f.Step(at(0), "c", media)
+	want(0, "c", None, false)
+	f.Step(at(1), "d", empty)
+	want(2, "d", None, true)
+	want(3, "d", Unblock, true)
+}
+
 func TestIgnoresLowScoreAndOtherLabels(t *testing.T) {
 	f := feed(map[string]float32{"porn": 0.3, "neutral": 0.99})
-	if got, _, _ := f.Step(at(0), clip); got != None {
+	if got, _, _ := f.Step(at(0), "", media); got != None {
 		t.Fatalf("got %v", got)
 	}
 }
@@ -141,7 +169,7 @@ func BenchmarkDetect(b *testing.B) {
 func TestFlaggedClassesAddUp(t *testing.T) {
 	f := feed(map[string]float32{"porn": 0.3, "hentai": 0.3, "neutral": 0.4})
 	f.labels["hentai"] = true
-	if got, _, _ := f.Step(at(0), clip); got != Block {
+	if got, _, _ := f.Step(at(0), "", media); got != Block {
 		t.Fatalf("porn+hentai 0.6 not blocked: %v", got)
 	}
 }
@@ -167,7 +195,7 @@ func TestOnnxruntimeUnpack(t *testing.T) {
 }
 
 // fakeOBS accepts every request except the kind named in fail, and records what it was sent.
-func fakeOBS(t *testing.T, fail string) (*goobs.Client, *[]string) {
+func fakeOBS(t *testing.T, fail string) (*goobs.Client, *[]string, Settings) {
 	var got []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
@@ -197,10 +225,14 @@ func fakeOBS(t *testing.T, fail string) (*goobs.Client, *[]string) {
 			if m.D.Type == fail {
 				code = 702
 			}
+			data := map[string]any{"sceneItemId": 1, "imageData": "data:image/png;base64,cGljdHVyZQ==", "inputMuted": false,
+				"sceneItemTransform": map[string]any{"sourceWidth": 800, "sourceHeight": 600}}
+			if code != 100 {
+				data = nil // OBS sends none with an error
+			}
 			c.WriteJSON(map[string]any{"op": 7, "d": map[string]any{"requestType": m.D.Type, "requestId": m.D.ID,
-				"requestStatus": map[string]any{"result": code == 100, "code": code},
-				"responseData": map[string]any{"sceneItemId": 1, "inputMuted": false,
-					"sceneItemTransform": map[string]any{"sourceWidth": 800, "sourceHeight": 600}}}})
+				"requestStatus": map[string]any{"result": code == 100, "code": code, "comment": "Failed to render screenshot."},
+				"responseData":  data}})
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -209,14 +241,38 @@ func fakeOBS(t *testing.T, fail string) (*goobs.Client, *[]string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { obs.Disconnect() })
-	return obs, &got
+	host, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	n, _ := strconv.Atoi(port)
+	return obs, &got, Settings{OBSHost: host, OBSPort: n}
+}
+
+func TestShooterReadsPicture(t *testing.T) {
+	_, _, s := fakeOBS(t, "")
+	shots, err := newShooter(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shots.conn.Close()
+	for range 2 { // the buffers are reused
+		if got, err := shots.shot("RAW"); err != nil || string(got) != "picture" {
+			t.Fatalf("got %q, %v", got, err)
+		}
+	}
+	_, _, s = fakeOBS(t, "GetSourceScreenshot")
+	if shots, err = newShooter(s); err != nil {
+		t.Fatal(err)
+	}
+	defer shots.conn.Close()
+	if _, err := shots.shot("RAW"); err != errNoPicture {
+		t.Fatalf("got %v, want errNoPicture", err)
+	}
 }
 
 func TestBlockBlursOrElseHides(t *testing.T) {
 	for fail, wantVisible := range map[string]string{"": "true", "CreateSourceFilter": "false", "SetInputMute": "false"} {
-		obs, got := fakeOBS(t, fail)
+		obs, got, _ := fakeOBS(t, fail)
 		f := &Feed{Cfg: FeedConfig{Scene: "Main", DelayedSource: "Delayed"}}
-		if err := (&App{obs: obs}).apply(f, Block, nil, ""); err != nil {
+		if err := (&App{obs: obs}).apply(f, Block, nil, nil); err != nil {
 			t.Fatalf("fail=%q: %v", fail, err)
 		}
 		if !slices.ContainsFunc(*got, func(r string) bool {

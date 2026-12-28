@@ -23,9 +23,8 @@ In each dashboard (Saweria, Trakteer, Tako), open the media share settings and:
 
 ## Step 3: use the app
 1. Open OBS, then **Shikigami**. It is a single file; nothing else needs to sit next to it.
-   - Windows: if you see "Windows protected your PC", click **More info > Run anyway** (the app is not signed). If no
-     window opens, install Microsoft's WebView2 Runtime.
-   - Linux: needs WebKitGTK 4.1 (`sudo apt install libwebkit2gtk-4.1-0` on Ubuntu 22.04 or newer).
+   - Windows: if you see "Windows protected your PC", click **More info > Run anyway** (the app is not signed).
+   - Linux: a normal desktop (Ubuntu 22.04 or newer) already has what it needs.
 2. Pick your platform, paste its overlay link, pick the scene your viewers see and click **Set it up for me**.
    The app creates every OBS source it needs. Repeat for each platform, and for each link if a platform gives you several.
    You do this once: the link is remembered, also after **Remove** (in `settings.json` on this PC only).
@@ -47,11 +46,15 @@ Source Clone of it (audio on, Sync Offset 2500 ms) in the live scene, and a Dyna
 
 ## Build (developers)
 ```
-./build.sh linux      # dist/shikigami-linux.tar.gz (needs webkit2gtk-4.1)
+./build.sh linux      # dist/shikigami-linux.tar.gz (needs Wayland, X11 and EGL dev files, see build.sh)
 ./build.sh windows    # dist/shikigami-windows.zip (needs mingw-w64 or zig, see build.sh)
-go test ./...         # tests, incl. model parity with the original TFLite model (run a build first: it fetches lib/)
+go test -tags novulkan ./...  # tests, incl. model parity with the original TFLite model (run a build first: it fetches lib/)
 ```
-For a quick dev build: `go build -tags desktop,production,webkit2_41 -o shikigami .`
+For a quick dev build: `go build -tags novulkan -o shikigami .`. The window is drawn with [Gio](https://gioui.org) (`ui.go`);
+`novulkan` makes it use OpenGL, so the Vulkan headers are not needed.
+
+Every merge to `main` runs the tests, builds both packages and publishes them as a new test release
+(`.github/workflows/release.yml`). If a test or build fails, nothing is published.
 
 The delay is 2.5 s; the app writes it to the Dynamic Delay filter. Detection plus one screenshot round
 takes well under 1 s, so that leaves a margin.

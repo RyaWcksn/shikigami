@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds release archives into dist/: ./build.sh linux | windows | all (default)
-#   linux:   needs webkit2gtk-4.1 dev files; output shikigami-linux.tar.gz
+#   linux:   needs the dev files of Wayland, X11, xkbcommon and EGL (package names: .github/workflows/release.yml); output shikigami-linux.tar.gz
 #   windows: needs a Windows C cross-compiler (onnxruntime_go uses cgo), either
 #            sudo pacman -S mingw-w64-gcc   (default CC)
 #            or Zig: CC="zig cc -target x86_64-windows-gnu" ./build.sh windows
@@ -34,7 +34,7 @@ pack() {
 linux() {
   fetch "onnxruntime-linux-x64-$ORT_VERSION.tgz" "lib/libonnxruntime.so.$ORT_VERSION" libonnxruntime.so
   rm -rf dist/shikigami-linux && mkdir -p dist/shikigami-linux
-  go build -tags desktop,production,webkit2_41 -trimpath -ldflags "-s -w" -o dist/shikigami-linux/shikigami .
+  go build -tags novulkan -trimpath -ldflags "-s -w" -o dist/shikigami-linux/shikigami .
   pack shikigami-linux
   tar -czf dist/shikigami-linux.tar.gz -C dist shikigami-linux
 }
@@ -43,7 +43,7 @@ windows() {
   fetch "onnxruntime-win-x64-$ORT_VERSION.zip" lib/onnxruntime.dll onnxruntime.dll
   rm -rf dist/shikigami-windows && mkdir -p dist/shikigami-windows
   # windowsgui + --subsystem: no console window behind the app (the second is needed with Zig's linker).
-  GOOS=windows GOARCH=amd64 CGO_ENABLED=1 CC="${CC:-x86_64-w64-mingw32-gcc}" go build -tags desktop,production -trimpath \
+  GOOS=windows GOARCH=amd64 CGO_ENABLED=1 CC="${CC:-x86_64-w64-mingw32-gcc}" go build -trimpath \
     -ldflags "-s -w -H windowsgui -extldflags=-Wl,--subsystem,windows" -o "dist/shikigami-windows/Shikigami.exe" .
   pack shikigami-windows
   rm -f dist/shikigami-windows.zip && (cd dist && 7z a -tzip shikigami-windows.zip shikigami-windows >/dev/null)

@@ -4,15 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"image"
 	"image/png"
 	"os"
 	"path/filepath"
-	"strings"
+	"strconv"
 	"sync"
 	"time"
 
@@ -22,8 +22,6 @@ import (
 	"github.com/andreykaipov/goobs/api/requests/general"
 	"github.com/andreykaipov/goobs/api/requests/inputs"
 	"github.com/andreykaipov/goobs/api/requests/sceneitems"
-	"github.com/andreykaipov/goobs/api/requests/sources"
-	wr "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 const (
@@ -52,25 +50,29 @@ type OBSSources struct {
 	Missing []string `json:"missing"` // OBS plugins that still need installing
 }
 
+// Blocked describes one blurred clip for the "Blurred clips" list.
+type Blocked struct {
+	Feed, Time string
+	Labels     map[string]float32
+	PNG        []byte
+}
+
 type App struct {
-	ctx      context.Context
+	// Set before use, or nil. Called with mu held, so they must not call back into App.
+	onStatus  func(state, msg string)
+	onBlocked func(Blocked)
+
 	mu       sync.Mutex // guards everything below
 	settings Settings
 	det      *Detector
 	obs      *goobs.Client
+	shots    *shooter
 	feeds    []*Feed
 	stop     context.CancelFunc
 	done     chan struct{}
 }
 
-func NewApp() *App { return &App{} }
-
-func (a *App) startup(ctx context.Context) {
-	a.ctx = ctx
-	a.settings = loadSettings()
-}
-
-func (a *App) shutdown(context.Context) { a.Stop() }
+func NewApp() *App { return &App{settings: loadSettings()} }
 
 func appDir() string {
 	d, _ := os.UserConfigDir()
@@ -224,23 +226,24 @@ func (a *App) Restore(name string) error {
 			if a.obs == nil {
 				return errors.New("not connected to OBS")
 			}
-			return a.apply(f, Unblock, nil, "")
+			return a.apply(f, Unblock, nil, nil)
 		}
 	}
 	return fmt.Errorf("no overlay named %q", name)
 }
 
 // onnxruntimePath writes the embedded ONNX Runtime library to the config folder,
-// because the OS can only load a library from a file. The name carries a hash of its
+// because the OS can only load a library from a file. The name identifies its
 // contents, so an update never overwrites a copy another running instance has loaded.
 func onnxruntimePath() (string, error) {
 	if ortLib == nil {
 		exe, _ := os.Executable()
 		return filepath.Join(filepath.Dir(exe), ortName), nil
 	}
-	sum := sha256.Sum256(ortLib)
+	// The start of the file holds its build id and layout. Hashing all of it would pull 35 MB into memory.
+	sum := sha256.Sum256(ortLib[:min(len(ortLib), 4096)])
 	dir := filepath.Join(appDir(), "runtime")
-	path := filepath.Join(dir, fmt.Sprintf("%x-%s", sum[:6], ortName))
+	path := filepath.Join(dir, fmt.Sprintf("%x-%d-%s", sum[:6], len(ortLib), ortName))
 	if fi, err := os.Stat(path); err == nil && fi.Size() == int64(len(ortLib)) {
 		return path, nil
 	}
@@ -267,8 +270,8 @@ func onnxruntimePath() (string, error) {
 }
 
 func (a *App) status(state, msg string) {
-	if a.ctx != nil {
-		wr.EventsEmit(a.ctx, "status", map[string]string{"state": state, "message": msg})
+	if a.onStatus != nil {
+		a.onStatus(state, msg)
 	}
 }
 
@@ -292,13 +295,19 @@ func (a *App) watch(ctx context.Context, s Settings) error {
 	if err != nil {
 		return err
 	}
+	shots, err := newShooter(s)
+	if err != nil {
+		obs.Disconnect()
+		return err
+	}
+	defer shots.conn.Close()
 	defer func() {
 		a.mu.Lock()
 		// Leaving (Stop or error): put every overlay back so nothing stays hidden.
 		for _, f := range a.feeds {
 			if f.blocked {
 				f.blocked = false
-				a.apply(f, Unblock, nil, "")
+				a.apply(f, Unblock, nil, nil)
 			}
 		}
 		a.obs = nil
@@ -306,15 +315,15 @@ func (a *App) watch(ctx context.Context, s Settings) error {
 		obs.Disconnect()
 	}()
 	a.mu.Lock()
-	a.obs = obs
+	a.obs, a.shots = obs, shots
 	// Start visible: never leave the stream stuck blocked after a restart.
 	for _, f := range a.feeds {
 		if err := armDelay(obs, f.Cfg.DelayedSource, s.Delay); err != nil {
 			a.mu.Unlock()
 			return err
 		}
-		f.blocked, f.allowed = false, false
-		if err := a.apply(f, Unblock, nil, ""); err != nil {
+		f.blocked, f.allowed, f.seen = false, false, ""
+		if err := a.apply(f, Unblock, nil, nil); err != nil {
 			a.mu.Unlock()
 			return err
 		}
@@ -334,42 +343,42 @@ func (a *App) watch(ctx context.Context, s Settings) error {
 	}
 }
 
+var hashSeed = maphash.MakeSeed()
+
 func (a *App) round() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, f := range a.feeds {
-		shot, err := a.obs.Sources.GetSourceScreenshot(sources.NewGetSourceScreenshotParams().
-			WithSourceName(f.Cfg.RawSource).WithImageFormat("png").WithImageWidth(shotWidth))
-		var img *image.NRGBA
-		var raw []byte
-		switch {
-		case err != nil && strings.Contains(err.Error(), "Failed to render screenshot"):
-			// OBS can't screenshot a 0x0 source (e.g. an Image source with no file). Its clone
-			// shows nothing either, so count it as an empty overlay instead of an error.
-			img = image.NewNRGBA(image.Rect(0, 0, 1, 1))
-		case err != nil:
+		raw, err := a.shots.shot(f.Cfg.RawSource)
+		if err != nil && err != errNoPicture {
 			return fmt.Errorf("screenshot of %q failed: %w", f.Cfg.RawSource, err)
+		}
+		hash := strconv.FormatUint(maphash.Bytes(hashSeed, raw), 16)
+		action, unchanged := f.StepUnchanged(time.Now(), hash)
+		var img *image.NRGBA
+		var hits map[string]float32
+		switch {
+		case unchanged:
+		case err == errNoPicture: // the clone shows nothing either, so this is an empty overlay
+			img = image.NewNRGBA(image.Rect(0, 0, 1, 1))
 		default:
-			if raw, err = base64.StdEncoding.DecodeString(shot.ImageData[strings.IndexByte(shot.ImageData, ',')+1:]); err != nil {
-				return err
-			}
 			decoded, err := png.Decode(bytes.NewReader(raw))
 			if err != nil {
 				return err
 			}
 			img = toNRGBA(decoded)
 		}
-		action, hits, err := f.Step(time.Now(), img)
-		if err != nil {
-			return err
+		if !unchanged {
+			if action, hits, err = f.Step(time.Now(), hash, img); err != nil {
+				return err
+			}
 		}
 		if action != None {
-			dataURI := ""
 			if action == Block { // only reachable with a real screenshot: an empty image never blocks
+				raw = bytes.Clone(raw) // the window keeps it
 				saveShot(f.Cfg.Name, raw)
-				dataURI = shot.ImageData
 			}
-			if err := a.apply(f, action, hits, dataURI); err != nil {
+			if err := a.apply(f, action, hits, raw); err != nil {
 				return err
 			}
 		}
@@ -378,7 +387,7 @@ func (a *App) round() error {
 }
 
 // apply blurs and mutes the delayed copy (or undoes that) and tells the UI. Caller holds a.mu.
-func (a *App) apply(f *Feed, action Action, hits map[string]float32, dataURI string) error {
+func (a *App) apply(f *Feed, action Action, hits map[string]float32, png []byte) error {
 	block := action == Block
 	visible := true
 	if block {
@@ -394,9 +403,8 @@ func (a *App) apply(f *Feed, action Action, hits map[string]float32, dataURI str
 			return err
 		}
 	}
-	if a.ctx != nil && block {
-		wr.EventsEmit(a.ctx, "blocked", map[string]any{
-			"feed": f.Cfg.Name, "time": time.Now().Format("15:04:05"), "labels": hits, "image": dataURI})
+	if a.onBlocked != nil && block {
+		a.onBlocked(Blocked{f.Cfg.Name, time.Now().Format("15:04:05"), hits, png})
 	}
 	return nil
 }
